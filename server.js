@@ -868,21 +868,44 @@ async function soldOutFlags() {
   paymentsCapCache = { at: Date.now(), soldOut };
   return soldOut;
 }
+// Amount + currency of each configured Stripe price, so the web app shows
+// what Stripe will charge instead of hardcoded prices. Cached 10 minutes.
+let paymentsPriceCache = { at: 0, prices: {} };
+async function stripePriceInfo() {
+  if (Date.now() - paymentsPriceCache.at < 600000) return paymentsPriceCache.prices;
+  const prices = {};
+  await Promise.all(Object.entries(stripeConfig.prices).map(async ([key, id]) => {
+    if (!id) return;
+    try {
+      const p = await stripe.prices.retrieve(id);
+      prices[key] = { amount: p.unit_amount, currency: p.currency, interval: p.recurring ? p.recurring.interval : null };
+    } catch (err) {
+      console.error(`[payments/config] price ${key} lookup failed:`, err.message);
+    }
+  }));
+  paymentsPriceCache = { at: Date.now(), prices };
+  return prices;
+}
 app.get('/api/payments/config', async (_req, res) => {
-  const on = key => stripeEnabled && Boolean(stripeConfig.prices[key]);
   const soldOut = stripeEnabled ? await soldOutFlags() : {};
+  const prices = stripeEnabled ? await stripePriceInfo() : {};
+  const on = key => {
+    const out = { available: stripeEnabled && Boolean(stripeConfig.prices[key]) };
+    if (out.available && prices[key]) out.price = prices[key];
+    return out;
+  };
   res.set('Cache-Control', 'public, max-age=60');
   res.json({
     stripe: {
       enabled: stripeEnabled,
       mode: stripeConfig.mode,
       products: {
-        pro: { monthly: { available: on('pro-monthly') }, annual: { available: on('pro-annual') } },
-        coach: { monthly: { available: on('coach-monthly') }, annual: { available: on('coach-annual') } },
-        foundingCoach: { available: on('founding-coach'), soldOut: !!soldOut['founding-coach'] },
-        prepPass: { available: on('prep-pass') },
-        meetPass: { available: on('meet-pass') },
-        lifetime: { available: on('lifetime'), soldOut: !!soldOut.lifetime },
+        pro: { monthly: on('pro-monthly'), annual: on('pro-annual') },
+        coach: { monthly: on('coach-monthly'), annual: on('coach-annual') },
+        foundingCoach: { ...on('founding-coach'), soldOut: !!soldOut['founding-coach'] },
+        prepPass: on('prep-pass'),
+        meetPass: on('meet-pass'),
+        lifetime: { ...on('lifetime'), soldOut: !!soldOut.lifetime },
       },
     },
     apple: { enabled: appleIapConfig.enabled && appleVerifiers.length > 0 },

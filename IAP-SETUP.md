@@ -101,10 +101,10 @@ Test mode and live mode have separate prices. Swap the price IDs together with t
 - `POST /api/stripe/webhook`: the raw body is verified with `STRIPE_WEBHOOK_SECRET`.
   - Idempotent via `stripeEvents/{event.id}`. A failed event is released so Stripe's retry runs it again.
   - Handles `checkout.session.completed` (subscriptions and one-off purchases), `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid` and `invoice.payment_failed`.
-- `GET /api/payments/config` (public): what the app may sell.
+- `GET /api/payments/config` (public): what the app may sell, with each price's amount and currency read from Stripe (cached 10 min).
   ```json
   { "stripe": { "enabled": true, "mode": "test",
-                "products": { "pro": { "monthly": { "available": true }, "annual": { … } },
+                "products": { "pro": { "monthly": { "available": true, "price": { "amount": 999, "currency": "eur", "interval": "month" } }, "annual": { … } },
                               "coach": { … }, "foundingCoach": { "available": true, "soldOut": false },
                               "prepPass": { … }, "meetPass": { … }, "lifetime": { "available": true, "soldOut": false } } },
     "apple": { "enabled": true } }
