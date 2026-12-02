@@ -14,8 +14,7 @@ const { defineSecret } = require('firebase-functions/params');
 // was crashing on the missing JWT_SECRET) until they're declared here and
 // passed to onRequest below — that's what actually populates
 // process.env.<NAME> at runtime, so server.js's existing process.env reads
-// need no changes. Add STRIPE_SECRET_KEY here once it's been set the same
-// way (it's optional today — server.js already guards its absence).
+// need no changes. Payment secrets are opt-in: see PAYMENT_SECRETS below.
 const jwtSecret = defineSecret('JWT_SECRET');
 // AI provider keys (src/coach/client.js). ANTHROPIC_API_KEY, when set, is
 // used alone (Claude for every AI route); Ollama Cloud, Groq and OpenRouter
@@ -38,6 +37,16 @@ const usdaApiKey = defineSecret('USDA_API_KEY');
 // APNS_TEAM_ID are plain settings in .env.
 const apnsKey = defineSecret('APNS_KEY');
 
+// Payment secrets (src/config/stripe.js, src/config/appleIap.js). A declared
+// secret that doesn't exist fails the deploy, so they're opt-in: set each one
+// (`firebase functions:secrets:set STRIPE_SECRET_KEY`, …) and list its name in
+// PAYMENT_SECRETS in .env, e.g.
+//   PAYMENT_SECRETS=STRIPE_SECRET_KEY,STRIPE_WEBHOOK_SECRET,APPLE_IAP_PRIVATE_KEY
+const OPTIONAL_PAYMENT_SECRETS = new Set(['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET', 'APPLE_IAP_PRIVATE_KEY']);
+const paymentSecrets = String(process.env.PAYMENT_SECRETS || '')
+  .split(',').map(s => s.trim()).filter(n => OPTIONAL_PAYMENT_SECRETS.has(n))
+  .map(n => defineSecret(n));
+
 const app = require('./server');
 
 // All routes (POST /api/intake, /login, /coach/*, etc.) are served under
@@ -52,7 +61,7 @@ exports.api = onRequest({
   secrets: [
     jwtSecret, anthropicApiKey, ollamaApiKey, groqApiKey, openRouterApiKey, intakeCoachUsername,
     googleHealthClientId, googleHealthClientSecret, googleHealthRedirectUri,
-    resendApiKey, usdaApiKey, apnsKey
+    resendApiKey, usdaApiKey, apnsKey, ...paymentSecrets
   ]
 }, app);
 
