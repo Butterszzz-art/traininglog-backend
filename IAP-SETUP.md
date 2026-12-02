@@ -1,90 +1,129 @@
-# Payment System — Stripe Webhook + Apple IAP
+# Payments: Apple IAP (iOS) + Stripe (web/Android)
 
-Two separate payment rails now converge on one write path
-(`applyEntitlement()` in `server.js`) that sets `userPlan`/`subStatus`/
-`subCurrentPeriodEnd`/`billingCycle`/`subSource` on `users/{uid}` — the same
-fields `GET /api/user/plan` already reads. Neither rail knows about the
-other; a user who subscribes on both platforms just has whichever one wrote
-last win, which is an acceptable v1 trade-off (cross-platform subscription
-merging is a real product decision, not a technical default to bake in here).
+The backend runs as the Firebase function `api` (project `pocketcoach-280c4`).
+Base URL for everything below:
 
-## 1. Stripe webhook — real, not a skeleton, just needs configuring
+```
+https://us-central1-pocketcoach-280c4.cloudfunctions.net/api
+```
 
-This closes a pre-existing gap: no Stripe webhook existed anywhere in this
-codebase, so `userPlan`/`subStatus` never actually updated after a real
-checkout completed — see `PHASE2-NOTES.md` gap #6.
+**Where settings live.** Plain settings go in the tracked `.env`, which is deployed with the function. Secrets go in Secret Manager: `firebase functions:secrets:set NAME`. List each secret's name in `PAYMENT_SECRETS` in `.env` so `functions-entry.js` binds it; a secret that's declared but not set fails the deploy. Deploy only from a clean `origin/main` worktree.
 
-1. Stripe Dashboard → Developers → Webhooks → **Add endpoint**.
-2. URL: `https://<your-backend>/api/stripe/webhook`.
-3. Events to send: `checkout.session.completed`, `customer.subscription.created`,
-   `customer.subscription.updated`, `customer.subscription.deleted`,
-   `invoice.payment_failed`.
-4. Copy the **Signing secret** → `STRIPE_WEBHOOK_SECRET` env var.
-5. Test with the Stripe CLI: `stripe listen --forward-to localhost:PORT/api/stripe/webhook`,
-   then `stripe trigger checkout.session.completed`.
+**One source of truth.** Both rails write through `applyEntitlement()` (`src/applyEntitlement.js`). Each change is mirrored into `users/{uid}/entitlements`, and `GET /api/user/plan` resolves the **highest active entitlement** across Stripe, Apple, passes and lifetime. A change from one store never overwrites the user-doc plan while the other store holds a live, higher plan. So an Apple `EXPIRED` doesn't downgrade a paying Stripe subscriber, and the reverse holds too.
 
-Nothing else to build here — `/api/stripe/create-checkout-session` and
-`/api/stripe/portal` (both pre-existing) already set the `username`/`plan`/
-`billing` metadata the webhook reads.
+## 1. Apple In-App Purchase
 
-## 2. Apple IAP — built; needs App Store Connect setup, then switch on
+Code: `src/config/appleIap.js`, `src/routes/appleIap.js` (tests: `tests/appleIapStore.test.js`, `scripts/test-apple-iap.js`).
 
-iOS subscriptions go through StoreKit (Guideline 3.1.1) in every storefront,
-including the EU. Code: `src/routes/appleIap.js` (tests:
-`scripts/test-apple-iap.js`), client in TrainingLog-mobile `src/js/payments.js`
-using `@capgo/native-purchases`.
+| Variable | Where | Notes |
+|---|---|---|
+| `APPLE_APP_ID` | `.env` | Numeric Apple ID (App Store Connect → App Information). **Turns IAP on.** Without it only sandbox purchases verify. |
+| `APPLE_BUNDLE_ID` | `.env` | Default `org.pocketcoachcoms.app` |
+| `APPLE_IAP_ENV` | `.env` | `production` (default: production first, sandbox fallback) or `sandbox` |
+| `APPLE_IAP_ENABLED` | `.env` | Optional: `true` forces IAP on (sandbox only, without an app id); `false` forces it off |
+| `APPLE_IAP_KEY_ID`, `APPLE_IAP_ISSUER_ID` | `.env` | In-App Purchase key (Users and Access → Integrations). Only used by tools such as the test-notification script. |
+| `APPLE_IAP_PRIVATE_KEY` | secret | The `.p8` contents. Literal `\n` sequences are fine. |
 
-How it fits together:
-- The app asks `GET /api/iap/apple/account-token` for the user's UUID
-  (`users/{uid}.appleAccountToken`; Apple requires a UUID and Firebase uids
-  aren't) and passes it to StoreKit as `appAccountToken`.
-- After purchase or restore it sends StoreKit 2's signed transaction to
-  `POST /api/iap/apple/verify`, which checks it up to Apple Root CA - G3
-  (`certs/AppleRootCA-G3.cer`), requires the token to match the signed-in
-  account, and grants the plan if the transaction is live.
-- Renewals, expiries and refunds arrive at `POST /api/iap/apple/notifications`
-  and are matched by token, falling back to `appleOriginalTransactionId`.
-- Production **and** sandbox purchases are accepted (production first). App
-  Review and TestFlight always buy in the sandbox.
+The server never crashes on missing values: it logs one `[Apple IAP]` line saying what is off.
 
-### 2a. App Store Connect
-1. Business → sign the **Paid Apps** agreement and add bank/tax details
-   (products can't be sold until this is active). Enrol in the **App Store
-   Small Business Program** for the 15% rate.
-2. Your app → Monetization → Subscriptions → create one subscription group
-   ("Pocket Coach") with these four auto-renewable products, **exactly these
-   ids**:
-   - `com.pocketcoach.app.pro.monthly`, `com.pocketcoach.app.pro.annual`
-   - `com.pocketcoach.app.coach.monthly`, `com.pocketcoach.app.coach.annual`
-   Rank Coach above Pro in the group so moving between them is an upgrade.
-   Set prices per country (EUR for the EU), and add a **1-week free trial
-   introductory offer** to each if you want to keep the 7-day trial.
-3. App Information → **App Store Server Notifications** → Version 2, both
-   Production and Sandbox URLs:
+**Sandbox fallback.** App Review tests the production build with **sandbox** purchases. `/verify` and `/notifications` try the production verifier first and fall back to sandbox. The environment is stored as `users/{uid}.appleEnvironment`.
+
+### Endpoints (`/api/iap/apple`)
+- `GET /status`: `{ enabled, environment, bundleId, productIds }`. Contains no secrets.
+- `GET /account-token` (auth): the UUID passed to StoreKit as `appAccountToken`.
+- `POST /verify` (auth): `{ signedTransaction }` → `{ active, plan }`. It rejects:
+  - another bundle
+  - an unknown product
+  - a token belonging to another account
+- `POST /notifications`: App Store Server Notifications V2.
+  - **Idempotency:** each notification is stored in `appleNotifications/{notificationUUID}`, with its result in `status`.
+  - **Response:** 200 for every verified payload, even if processing failed (the error is recorded on that doc); 400 only when the signature check fails.
+  - **How each notification type is handled:**
+
+| Notification | Effect |
+|---|---|
+| `SUBSCRIBED`, `DID_RENEW`, `OFFER_REDEEMED`, `RENEWAL_EXTENDED`, `DID_CHANGE_RENEWAL_PREF/UPGRADE` | Grants the plan until `expiresDate` |
+| `DID_CHANGE_RENEWAL_PREF` (downgrade) | Records `appleRenewalPlan` / `appleRenewalBillingCycle` |
+| `DID_CHANGE_RENEWAL_STATUS` | Records `appleAutoRenew` |
+| `DID_FAIL_TO_RENEW/GRACE_PERIOD` | Keeps the plan (`subStatus: in_grace`) until the grace period ends |
+| `DID_FAIL_TO_RENEW` (no subtype) | Downgrades to free (`billing_retry`); a later `DID_RENEW` restores it |
+| `EXPIRED`, `GRACE_PERIOD_EXPIRED` | Downgrades to free |
+| `REFUND`, `REVOKE` | Downgrades immediately (revoked) |
+| `TEST` | Logged only |
+| anything else | Logged, 200 |
+
+### App Store Connect
+1. Business: sign the **Paid Apps Agreement**, add bank and tax details, enrol in the **Small Business Program**, and set the **DSA trader** status.
+2. Subscriptions: create one group, "Pocket Coach", containing `com.pocketcoach.app.pro.monthly`, `.pro.annual`, `.coach.monthly` and `.coach.annual`. Rank Coach above Pro.
+3. App Information → **App Store Server Notifications**: set Version 2, with both Production and Sandbox pointing at:
    `https://us-central1-pocketcoach-280c4.cloudfunctions.net/api/api/iap/apple/notifications`
-4. Note the app's numeric **Apple ID** (App Information).
-5. Users and Access → Sandbox → create a sandbox tester for your own testing.
+4. Set `APPLE_APP_ID` in `.env` and deploy.
 
-### 2b. Backend
-In the deployed `.env`: `APPLE_IAP_ENABLED=true`, `APPLE_APP_ID=<numeric Apple ID>`.
-Without `APPLE_APP_ID` only sandbox purchases verify, which is enough for
-TestFlight and App Review but not for real customers.
+### Send a TEST notification
+```
+node scripts/apple-test-notification.js            # sandbox URL
+node scripts/apple-test-notification.js production # production URL
+```
+This needs `APPLE_IAP_KEY_ID`, `APPLE_IAP_ISSUER_ID`, `APPLE_IAP_PRIVATE_KEY` and `APPLE_BUNDLE_ID` in your shell or `.env`. The script prints Apple's delivery result. The function log shows `[Apple IAP] TEST notification received`.
 
-### 2c. Testing
-Install a TestFlight build, buy with a sandbox tester, and check:
-- `users/{uid}` gets `userPlan`, `subSource: 'apple'`, `appleOriginalTransactionId`
-- Restore Purchases on a second device signed into the same account
-- A renewal (sandbox renews monthly subscriptions every few minutes)
-  arrives at `/notifications` and extends `subCurrentPeriodEnd`
+## 2. Stripe
 
-## 3. What deliberately isn't handled yet
+Code: `src/config/stripe.js`, `src/stripePurchases.js`, and the routes in `server.js` (tests: `tests/stripeStore.test.js`, `tests/stripeBilling.test.js`).
 
-- Cross-platform subscription reconciliation (user has both a Stripe and an
-  Apple subscription active at once).
-- Apple subscription cancellation from our side — not possible; Apple is the
-  merchant of record. `DELETE /account` only cancels the Stripe rail; an
-  Apple subscriber must cancel via iOS Settings → [name] → Subscriptions, or
-  we let it lapse naturally since deleting the account removes the Firestore
-  doc that grants access either way.
-- Coach-tier per-seat billing, if that's ever built — today `coach` is a
-  flat-fee plan, same shape on both rails.
+| Variable | Where | Notes |
+|---|---|---|
+| `STRIPE_SECRET_KEY` | secret | `sk_test_…` or `sk_live_…`. Startup logs TEST/LIVE. Missing → Stripe is off and the app shows "Upgrades coming soon". |
+| `STRIPE_WEBHOOK_SECRET` | secret | Signing secret of the webhook endpoint |
+| `STRIPE_PRICE_PRO_MONTHLY`, `STRIPE_PRICE_PRO_ANNUAL` | `.env` | EUR prices. The older `STRIPE_PRO_MONTHLY_PRICE_ID`-style names still work. |
+| `STRIPE_PRICE_COACH_MONTHLY`, `STRIPE_PRICE_COACH_ANNUAL` | `.env` | |
+| `STRIPE_PRICE_FOUNDING_COACH_MONTHLY` | `.env` | Coach plan, sold out at 50 live subscriptions |
+| `STRIPE_PRICE_PREP_PASS` / `STRIPE_PRICE_MEET_PASS` | `.env` | One-off purchases: 16 / 8 weeks of Pro, extending any pass already held |
+| `STRIPE_PRICE_LIFETIME` | `.env` | One-off Founder Lifetime (Pro), sold out at 100 |
+| `STRIPE_AUTOMATIC_TAX` | `.env` | `true` once Stripe Tax is set up (default `false`) |
+| `PUBLIC_APP_URL` | `.env` | Default `https://pocketcoachcoms.org` |
+
+Test mode and live mode have separate prices. Swap the price IDs together with the key.
+
+### Endpoints
+- `POST /api/stripe/create-checkout-session` (auth):
+  - **Request body:**
+    - `{ plan, billing }` for a subscription, or `{ product: 'founding-coach' | 'prep-pass' | 'meet-pass' | 'lifetime' }`.
+    - The EU withdrawal waiver is required.
+  - **Errors:**
+    - `409 { code: 'sold_out' }` when a capped product is full.
+    - `400 { code: 'unavailable' }` when the product has no price.
+  - **Session settings:**
+    - Billing address required.
+    - Tax-ID collection on.
+    - `automatic_tax` follows `STRIPE_AUTOMATIC_TAX`.
+    - Metadata `{ username, uid, plan, billing, product, productType }` goes on both the session and the subscription.
+- `GET /api/stripe/portal` (auth): the billing portal.
+- `POST /api/stripe/webhook`: the raw body is verified with `STRIPE_WEBHOOK_SECRET`.
+  - Idempotent via `stripeEvents/{event.id}`. A failed event is released so Stripe's retry runs it again.
+  - Handles `checkout.session.completed` (subscriptions and one-off purchases), `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid` and `invoice.payment_failed`.
+- `GET /api/payments/config` (public): what the app may sell.
+  ```json
+  { "stripe": { "enabled": true, "mode": "test",
+                "products": { "pro": { "monthly": { "available": true }, "annual": { … } },
+                              "coach": { … }, "foundingCoach": { "available": true, "soldOut": false },
+                              "prepPass": { … }, "meetPass": { … }, "lifetime": { "available": true, "soldOut": false } } },
+    "apple": { "enabled": true } }
+  ```
+
+### Stripe Dashboard
+1. Finish account verification (sole proprietor, KvK, ID, IBAN).
+2. Create the products and prices **in EUR**, in both test and live mode. Note every `price_…`.
+3. Developers → Webhooks → add the endpoint `https://us-central1-pocketcoach-280c4.cloudfunctions.net/api/api/stripe/webhook` with these events:
+   - `checkout.session.completed`
+   - `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`
+   - `invoice.paid`
+   - `invoice.payment_failed`
+
+   Store its signing secret: `firebase functions:secrets:set STRIPE_WEBHOOK_SECRET`.
+4. Run `firebase functions:secrets:set STRIPE_SECRET_KEY`.
+5. Add `PAYMENT_SECRETS=STRIPE_SECRET_KEY,STRIPE_WEBHOOK_SECRET` (plus `APPLE_IAP_PRIVATE_KEY` if set) to `.env`, then deploy.
+6. Local test: run `stripe listen --forward-to localhost:PORT/api/stripe/webhook`, then `stripe trigger checkout.session.completed`.
+
+## 3. Not handled
+- Cancelling an Apple subscription from our side isn't possible, because Apple is the merchant of record. `DELETE /account` only cancels Stripe.
+- Passes, Lifetime and Founding Coach are web-only (Stripe) in v1. iOS sells the four subscriptions only.

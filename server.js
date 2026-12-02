@@ -21,6 +21,10 @@ const { createClientPro } = require('./src/clientPro');
 const AI_LIMITS = require('./src/config/aiLimits');
 const { createEntitlements, pickEffective, legacyEntitlement, toDate, SUBSCRIPTION_SOURCES } = require('./src/entitlements');
 const stripeBilling = require('./src/stripeBilling');
+const { createApplyEntitlement } = require('./src/applyEntitlement');
+const { loadStripeConfig, describeStripeConfig, productKeyFor, PRODUCTS: STRIPE_PRODUCTS } = require('./src/config/stripe');
+const { createStripePurchases, checkoutSessionParams } = require('./src/stripePurchases');
+const { loadAppleIapConfig, describeAppleIapConfig } = require('./src/config/appleIap');
 const { createCoachCodes, formatCode } = require('./src/coachCode');
 const coachGuide = require('./src/coachGuide');
 const fs = require('fs');
@@ -272,12 +276,16 @@ function ownUsername(req, res) {
 // Initialized here, above CORS/body-parsing, because the webhook route below
 // needs `stripe`/`stripeEnabled` and must itself be registered before the
 // global express.json() middleware (see that route for why).
-const stripeEnabled = Boolean(process.env.STRIPE_SECRET_KEY);
+// Prices, keys and URLs: src/config/stripe.js (env-driven, EUR prices).
+const stripeConfig = loadStripeConfig();
+console.log(describeStripeConfig(stripeConfig));
+const stripeEnabled = stripeConfig.enabled;
 let stripe = null;
 if (stripeEnabled) {
   const Stripe = require('stripe');
-  stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
+  stripe = new Stripe(stripeConfig.secretKey);
 }
+const stripePurchases = createStripePurchases({ db });
 
 // ── CORS ──────────────────────────────────────────────────────────────────────
 const defaultOrigins = 'https://pocketcoachcoms.org,https://coaching.pocketcoachcoms.org,http://localhost:5173';
@@ -326,7 +334,7 @@ app.use(cors({
 // this codebase, so userPlan/subStatus never actually updated after a real
 // Stripe checkout completed — a paying user's account stayed on "free"
 // until someone manually fixed it.
-const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET || null;
+const stripeWebhookSecret = stripeConfig.webhookSecret;
 
 app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
   if (!stripeEnabled || !stripeWebhookSecret) {
@@ -342,11 +350,33 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
     return res.status(400).send(`Webhook signature verification failed: ${err.message}`);
   }
 
+  // Stripe can deliver an event more than once: stripeEvents/{event.id}.
+  let fresh;
+  try {
+    fresh = await stripePurchases.claimEvent(event);
+  } catch (err) {
+    console.error('[Stripe webhook] Could not record event:', err.message);
+    return res.status(500).send('Webhook handler failed');
+  }
+  if (!fresh) return res.json({ received: true, duplicate: true });
+
   try {
     switch (event.type) {
       case 'checkout.session.completed': {
         const session = event.data.object;
-        const { username, plan, billing } = session.metadata || {};
+        const { username, plan, billing, product } = session.metadata || {};
+        if (session.mode === 'payment') {
+          // Prep Pass, Meet Pass, Founder Lifetime (src/stripePurchases.js).
+          if (session.payment_status !== 'paid' && session.payment_status !== 'no_payment_required') break;
+          const uid = session.metadata?.uid || (username ? await resolveFirestoreUid(username) : null);
+          if (uid && product) {
+            await stripePurchases.grantOneOff({ uid, productKey: product, sessionId: session.id });
+            if (session.customer) await db.collection('users').doc(uid).set({ stripeCustomerId: session.customer }, { merge: true });
+          } else {
+            console.warn(`[Stripe webhook] one-off session ${session.id} has no account/product.`);
+          }
+          break;
+        }
         if (username && plan) {
           // The subscription may still be in its trial; the
           // customer.subscription.* events carry the exact status.
@@ -358,7 +388,9 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
           await applyEntitlement({
             username, plan, status, billingCycle: billing || 'monthly',
             source: 'stripe', sourceCustomerId: session.customer,
-            extraFields: session.subscription ? { stripeSubscriptionId: session.subscription } : null,
+            extraFields: session.subscription
+              ? { stripeSubscriptionId: session.subscription, stripeProduct: product || `${plan}-${billing || 'monthly'}` }
+              : null,
           });
         }
         break;
@@ -366,14 +398,14 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
       case 'customer.subscription.created':
       case 'customer.subscription.updated': {
         const sub = event.data.object;
-        const { username, plan, billing } = sub.metadata || {};
+        const { username, plan, billing, product } = sub.metadata || {};
         if (username && plan) {
           const userDoc = await stripeUserDoc(username);
           if (stripeBilling.isStaleSubscriptionEvent(userDoc, sub.id, { status: sub.status })) {
             console.log(`[Stripe webhook] ${event.type} for old subscription ${sub.id} ignored.`);
             break;
           }
-          const extraFields = { stripeSubscriptionId: sub.id };
+          const extraFields = { stripeSubscriptionId: sub.id, stripeProduct: product || `${plan}-${billing || 'monthly'}` };
           if (sub.trial_start) extraFields.stripeTrialUsedAt = new Date(sub.trial_start * 1000).toISOString();
           await applyEntitlement({
             username, plan, status: sub.status, // active | trialing | past_due | unpaid | ...
@@ -402,6 +434,26 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
         }
         break;
       }
+      case 'invoice.paid': {
+        // A renewal went through: move the period end forward.
+        const invoice = event.data.object;
+        if (invoice.subscription) {
+          const sub = await stripe.subscriptions.retrieve(invoice.subscription);
+          const { username, plan, billing } = sub.metadata || {};
+          if (username && plan) {
+            const userDoc = await stripeUserDoc(username);
+            if (stripeBilling.isStaleSubscriptionEvent(userDoc, sub.id, { status: sub.status })) break;
+            await applyEntitlement({
+              username, plan, status: sub.status,
+              periodEnd: sub.current_period_end ? new Date(sub.current_period_end * 1000).toISOString() : null,
+              billingCycle: billing || 'monthly',
+              source: 'stripe', sourceCustomerId: sub.customer,
+              extraFields: { stripeSubscriptionId: sub.id },
+            });
+          }
+        }
+        break;
+      }
       case 'invoice.payment_failed': {
         // Renewal failed — Stripe will retry per its retry schedule (or per
         // Smart Retries if enabled); reflect past_due immediately rather
@@ -427,6 +479,7 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
     return res.json({ received: true });
   } catch (err) {
     console.error(`[Stripe webhook] Failed handling ${event.type}:`, err.message);
+    await stripePurchases.releaseEvent(event);
     // 500 so Stripe retries — a failure here is our-side (e.g. a Firestore
     // write error), not a reason to tell Stripe the event was bad.
     return res.status(500).send('Webhook handler failed');
@@ -676,8 +729,8 @@ app.post('/api/stripe/create-checkout-session', authenticateToken, async (req, r
   // Always the caller's own account — a body `username` is ignored, so a
   // subscription (and its referral-credit trial) can't be pointed at someone else.
   const username = req.user?.username;
-  const { plan, billing, withdrawalWaiver } = req.body;
-  if (!username || !plan) return res.status(400).json({ error: 'username and plan required' });
+  const { plan, billing, withdrawalWaiver, product } = req.body || {};
+  if (!username || (!plan && !product)) return res.status(400).json({ error: 'username and plan required' });
   // EU/UK consumers have a 14-day right of withdrawal. The checkout sheet asks
   // them to request that the paid service start within it (terms.html#refunds);
   // without that request we'd owe a full refund for any days already used.
@@ -685,14 +738,13 @@ app.post('/api/stripe/create-checkout-session', authenticateToken, async (req, r
     return res.status(400).json({ error: 'Please confirm you want your subscription to start straight away.' });
   }
 
-  const priceMap = {
-    'pro-monthly': process.env.STRIPE_PRO_MONTHLY_PRICE_ID,
-    'pro-annual': process.env.STRIPE_PRO_ANNUAL_PRICE_ID,
-    'coach-monthly': process.env.STRIPE_COACH_MONTHLY_PRICE_ID,
-    'coach-annual': process.env.STRIPE_COACH_ANNUAL_PRICE_ID,
-  };
-  const priceId = priceMap[plan + '-' + (billing || 'monthly')];
-  if (!priceId) return res.status(400).json({ error: 'Invalid plan/billing combination' });
+  // Subscriptions (plan + billing) or a named product: 'founding-coach',
+  // 'prep-pass', 'meet-pass', 'lifetime' (src/config/stripe.js).
+  const productKey = productKeyFor({ product, plan, billing });
+  if (!productKey) return res.status(400).json({ error: 'Invalid plan/billing combination' });
+  const productDef = STRIPE_PRODUCTS[productKey];
+  const priceId = stripeConfig.prices[productKey];
+  if (!priceId) return res.status(400).json({ error: 'This product isn’t available right now.', code: 'unavailable' });
 
   try {
     const uid = await resolveFirestoreUid(username);
@@ -709,6 +761,23 @@ app.post('/api/stripe/create-checkout-session', authenticateToken, async (req, r
     }
     const stripeCustomerId = userDoc.stripeCustomerId || null;
 
+    // Founding Coach (50) and Lifetime (100) are capped.
+    if (productDef.cap && await stripePurchases.isSoldOut(productKey)) {
+      return res.status(409).json({ error: 'sold_out', code: 'sold_out' });
+    }
+    // One-off purchases: Prep Pass, Meet Pass, Founder Lifetime.
+    if (productDef.mode === 'payment') {
+      if (productKey === 'lifetime' && userDoc.founderLifetime) {
+        return res.status(409).json({ error: 'You already have Founder Lifetime.', code: 'already_owned' });
+      }
+      const session = await stripe.checkout.sessions.create(checkoutSessionParams({
+        cfg: stripeConfig, productKey, priceId, username, uid, customerId: stripeCustomerId, termsVersion: TERMS_VERSION,
+      }));
+      return res.json({ url: session.url });
+    }
+    const subPlan = productDef.plan;
+    const subBilling = productDef.billing;
+
     // Already subscribed on Stripe: change the price on that subscription
     // (Pro ↔ Coach, monthly ↔ annual) instead of starting a second one.
     if (stripeCustomerId) {
@@ -723,7 +792,7 @@ app.post('/api/stripe/create-checkout-session', authenticateToken, async (req, r
           proration_behavior: 'create_prorations',
           metadata: {
             ...(live.metadata || {}),
-            username, plan, billing: billing || 'monthly',
+            username, plan: subPlan, billing: subBilling, product: productKey,
             planChangedAt: new Date().toISOString(),
             termsVersion: TERMS_VERSION,
           },
@@ -731,38 +800,23 @@ app.post('/api/stripe/create-checkout-session', authenticateToken, async (req, r
         // The customer.subscription.updated webhook applies it too; doing it
         // here means the app sees the new plan straight away.
         await applyEntitlement({
-          username, plan, status: updated.status,
+          username, plan: subPlan, status: updated.status,
           periodEnd: updated.current_period_end ? new Date(updated.current_period_end * 1000).toISOString() : null,
-          billingCycle: billing || 'monthly',
+          billingCycle: subBilling,
           source: 'stripe', sourceCustomerId: stripeCustomerId,
-          extraFields: { stripeSubscriptionId: updated.id },
+          extraFields: { stripeSubscriptionId: updated.id, stripeProduct: productKey },
         });
-        return res.json({ switched: true, plan, billing: billing || 'monthly' });
+        return res.json({ switched: true, plan: subPlan, billing: subBilling });
       }
     }
 
     // One standard trial per account (src/stripeBilling.js).
     const trialDays = stripeBilling.trialDaysFor({ credits, userDoc });
 
-    const sessionParams = {
-      mode: 'subscription',
-      payment_method_types: ['card'],
-      line_items: [{ price: priceId, quantity: 1 }],
-      success_url: (process.env.APP_URL || 'https://pocketcoachcoms.org') + '/payment-success.html?plan=' + plan,
-      cancel_url: (process.env.APP_URL || 'https://pocketcoachcoms.org') + '/#pricing',
-      subscription_data: {
-        ...(trialDays > 0 ? { trial_period_days: trialDays } : {}),
-        metadata: {
-          username, plan, billing: billing || 'monthly',
-          // Record of the withdrawal-period request, kept with the subscription.
-          withdrawalWaiverAcceptedAt: new Date().toISOString(),
-          termsVersion: TERMS_VERSION
-        }
-      },
-      metadata: { username, plan, billing: billing || 'monthly' },
-    };
-    if (stripeCustomerId) sessionParams.customer = stripeCustomerId;
-
+    const sessionParams = checkoutSessionParams({
+      cfg: stripeConfig, productKey, priceId, username, uid, customerId: stripeCustomerId,
+      trialDays, termsVersion: TERMS_VERSION,
+    });
     const session = await stripe.checkout.sessions.create(sessionParams);
     return res.json({ url: session.url });
   } catch (err) {
@@ -791,7 +845,7 @@ app.get('/api/stripe/portal', authenticateToken, async (req, res) => {
 
     const session = await stripe.billingPortal.sessions.create({
       customer: customerId,
-      return_url: (process.env.APP_URL || 'https://pocketcoachcoms.org') + '/#settings',
+      return_url: stripeConfig.appUrl + '/#settings',
     });
     return res.json({ url: session.url });
   } catch (err) {
@@ -800,23 +854,64 @@ app.get('/api/stripe/portal', authenticateToken, async (req, res) => {
   }
 });
 
+// GET /api/payments/config — public, no secrets. What the app may sell:
+// which Stripe products have a price, whether the capped ones are sold out,
+// and whether Apple IAP is on. Cap counts are cached for a minute.
+let paymentsCapCache = { at: 0, soldOut: {} };
+async function soldOutFlags() {
+  if (Date.now() - paymentsCapCache.at < 60000) return paymentsCapCache.soldOut;
+  const soldOut = {};
+  for (const key of ['founding-coach', 'lifetime']) {
+    try { soldOut[key] = firebaseEnabled ? await stripePurchases.isSoldOut(key) : false; }
+    catch (err) { console.error(`[payments/config] cap check for ${key} failed:`, err.message); soldOut[key] = false; }
+  }
+  paymentsCapCache = { at: Date.now(), soldOut };
+  return soldOut;
+}
+app.get('/api/payments/config', async (_req, res) => {
+  const on = key => stripeEnabled && Boolean(stripeConfig.prices[key]);
+  const soldOut = stripeEnabled ? await soldOutFlags() : {};
+  res.set('Cache-Control', 'public, max-age=60');
+  res.json({
+    stripe: {
+      enabled: stripeEnabled,
+      mode: stripeConfig.mode,
+      products: {
+        pro: { monthly: { available: on('pro-monthly') }, annual: { available: on('pro-annual') } },
+        coach: { monthly: { available: on('coach-monthly') }, annual: { available: on('coach-annual') } },
+        foundingCoach: { available: on('founding-coach'), soldOut: !!soldOut['founding-coach'] },
+        prepPass: { available: on('prep-pass') },
+        meetPass: { available: on('meet-pass') },
+        lifetime: { available: on('lifetime'), soldOut: !!soldOut.lifetime },
+      },
+    },
+    apple: { enabled: appleIapConfig.enabled && appleVerifiers.length > 0 },
+  });
+});
+
 // ── Apple In-App Purchase (IAP) ─────────────────────────────────────────────────
-// The iOS payment rail — see src/routes/appleIap.js. Off until
-// APPLE_IAP_ENABLED=true. Sandbox purchases (TestFlight, App Review) always
-// verify; production purchases verify once APPLE_APP_ID (the app's numeric
-// Apple ID from App Store Connect) is set.
-const appleIapEnabled = process.env.APPLE_IAP_ENABLED === 'true';
+// The iOS payment rail — see src/routes/appleIap.js and src/config/appleIap.js.
+// On once APPLE_APP_ID is set (or APPLE_IAP_ENABLED=true for sandbox only).
+// Production purchases are tried first, then sandbox: App Review and
+// TestFlight buy in the sandbox from the production build.
+const appleIapConfig = loadAppleIapConfig();
+{
+  const note = describeAppleIapConfig(appleIapConfig);
+  if (note) console.warn(note);
+}
 let appleVerifiers = [];
-if (appleIapEnabled) {
+if (appleIapConfig.enabled) {
   try {
     const { SignedDataVerifier, Environment } = require('@apple/app-store-server-library');
     appleVerifiers = createAppleVerifiers({
       SignedDataVerifier, Environment,
       // Apple Root CA - G3, from https://www.apple.com/certificateauthority/
-      // (SHA-256 63:34:3A:BF:…:3E:91:79).
+      // (SHA-256 63:34:3A:BF:…:3E:91:79). StoreKit 2 and Server Notifications
+      // V2 are signed under this root.
       rootCertificates: [fs.readFileSync(path.join(__dirname, 'certs', 'AppleRootCA-G3.cer'))],
-      bundleId: process.env.APPLE_BUNDLE_ID || 'org.pocketcoachcoms.app',
-      appAppleId: process.env.APPLE_APP_ID,
+      bundleId: appleIapConfig.bundleId,
+      appAppleId: appleIapConfig.appAppleId,
+      environment: appleIapConfig.environment,
     });
   } catch (err) {
     console.error('[Apple IAP] Failed to initialize verifiers:', err.message);
@@ -824,8 +919,9 @@ if (appleIapEnabled) {
   }
 }
 app.use('/api/iap/apple', createAppleIapRouter({
-  db, enabled: appleIapEnabled, verifiers: appleVerifiers, applyEntitlement,
+  db, enabled: appleIapConfig.enabled, verifiers: appleVerifiers, applyEntitlement,
   resolveUid: resolveFirestoreUid, authenticate: authenticateToken, sendError, sendSuccess,
+  bundleId: appleIapConfig.bundleId, environment: appleIapConfig.environment,
 }));
 
 // ── Account deletion ──────────────────────────────────────────────────────────
@@ -1205,49 +1301,18 @@ async function stripeUserDoc(username) {
   }
 }
 
-async function applyEntitlement({ username, uid, plan, status, periodEnd = null, billingCycle = null, source, sourceCustomerId = null, revoked = false, extraFields = null }) {
-  if (!firebaseEnabled) return false;
-  let resolvedUid = uid || null;
-  try {
-    if (!resolvedUid && username) {
-      resolvedUid = await resolveFirestoreUid(username);
-    }
-    if (!resolvedUid) {
-      console.warn(`[applyEntitlement] No Firestore uid for ${username ? `username "${username}"` : `uid "${uid}"`} — cannot apply entitlement.`);
-      return false;
-    }
-
-    const fields = {
-      userPlan: plan,
-      subStatus: status,
-      subCurrentPeriodEnd: periodEnd,
-      billingCycle,
-      subSource: source, // 'stripe' | 'apple' — which rail owns this subscription
-    };
-    if (source === 'stripe' && sourceCustomerId) fields.stripeCustomerId = sourceCustomerId;
-    if (source === 'apple' && sourceCustomerId) fields.appleOriginalTransactionId = sourceCustomerId;
-    // e.g. stripeSubscriptionId, stripeTrialUsedAt (src/stripeBilling.js).
-    if (extraFields) Object.assign(fields, extraFields);
-    await db.collection('users').doc(resolvedUid).set(fields, { merge: true });
-
-    // Mirror into users/{uid}/entitlements. The user-doc fields above stay the
-    // source of truth for subscriptions, so a failed mirror is logged, not fatal.
-    try {
-      await entitlements.mirrorSubscription(resolvedUid, { plan, status, rail: source, ref: sourceCustomerId || '', revoked });
-    } catch (err) {
-      console.error('[applyEntitlement] entitlement mirror failed:', err.message);
-    }
-    // A coach's plan starting or ending changes their clients' Client Pro.
-    clientProService.syncRoster(resolvedUid)
-      .catch(err => console.error('[applyEntitlement] Client Pro roster sync failed:', err.message));
-
-    const { customClaims = {} } = await fbAuth.getUser(resolvedUid);
-    await fbAuth.setCustomUserClaims(resolvedUid, { ...customClaims, tier: plan });
-    return true;
-  } catch (err) {
-    console.error('[applyEntitlement] Failed:', err.message);
-    return false;
+// Both payment rails write subscriptions through here (src/applyEntitlement.js):
+// the highest live plan across Stripe and Apple wins.
+let applyEntitlementImpl = null;
+async function applyEntitlement(args) {
+  if (!applyEntitlementImpl) {
+    applyEntitlementImpl = createApplyEntitlement({
+      enabled: firebaseEnabled, db, auth: fbAuth, entitlements,
+      resolveUid: resolveFirestoreUid,
+      syncRoster: uid => clientProService.syncRoster(uid),
+    });
   }
+  return applyEntitlementImpl(args);
 }
 
 // Generate unique referral code

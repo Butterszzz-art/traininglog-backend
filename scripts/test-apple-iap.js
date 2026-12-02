@@ -22,8 +22,14 @@ function docRef(id) {
     },
   };
 }
+const notifications = {};
 const db = {
-  collection: () => ({
+  collection: name => name === 'appleNotifications' ? ({
+    doc: id => ({
+      async create(data) { if (notifications[id]) { const e = new Error('already exists'); e.code = 6; throw e; } notifications[id] = { ...data }; },
+      async set(data) { notifications[id] = { ...(notifications[id] || {}), ...data }; },
+    }),
+  }) : ({
     doc: docRef,
     where: (field, _op, value) => ({
       limit: () => ({
@@ -45,7 +51,7 @@ function fakeVerifier(env) {
     if (prefix !== env) throw new Error('INVALID_ENVIRONMENT');
     return JSON.parse(json);
   };
-  return { verifyAndDecodeTransaction: async j => decode(j), verifyAndDecodeNotification: async j => decode(j) };
+  return { verifyAndDecodeTransaction: async j => decode(j), verifyAndDecodeNotification: async j => decode(j), verifyAndDecodeRenewalInfo: async j => decode(j) };
 }
 const jws = (env, obj) => `${env}|${JSON.stringify(obj)}`;
 const NOW = Date.parse('2026-10-01T00:00:00Z');
@@ -184,7 +190,8 @@ async function run() {
     assert.deepStrictEqual(await verifyWithAny([fakeVerifier('prod'), fakeVerifier('sandbox')], 'verifyAndDecodeTransaction', jws('sandbox', { a: 1 })), { a: 1 });
     await assert.rejects(() => verifyWithAny([], 'verifyAndDecodeTransaction', 'x'), /No Apple verifiers/);
     assert.deepStrictEqual(entitlementFromNotification('EXPIRED'), { plan: 'free', status: 'canceled' });
-    assert.deepStrictEqual(entitlementFromNotification('DID_FAIL_TO_RENEW'), { status: 'past_due' });
+    assert.deepStrictEqual(entitlementFromNotification('DID_FAIL_TO_RENEW'), { plan: 'free', status: 'billing_retry' });
+    assert.deepStrictEqual(entitlementFromNotification('DID_FAIL_TO_RENEW', 'GRACE_PERIOD'), { status: 'in_grace' });
     assert.deepStrictEqual(entitlementFromNotification('SUBSCRIBED'), { status: 'active' });
   });
 
