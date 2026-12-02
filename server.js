@@ -4951,7 +4951,20 @@ app.post('/api/intake', intakeLimiter, async (req, res) => {
       at: FieldValue.serverTimestamp(),
     };
 
-    const coachUid = await resolveFirestoreUid(INTAKE_COACH_USERNAME);
+    // A branded intake link (intake/?c=<slug>, docs/coach-branding.md) sends
+    // the lead to that coach. The page only sends `brand` when it showed the
+    // coach's brand, so a slug that no longer resolves is refused rather than
+    // landing in the default coach's leads.
+    let coachUid = null;
+    if (req.body?.brand != null) {
+      const found = brandingFlag.anyEnabled ? await coachBrands.bySlug(req.body.brand) : null;
+      if (!found || !(await coachCodes.coachIsActive(found.coachUid))) {
+        return sendError(res, 404, 'intake.brand_not_found', 'This intake link is no longer active. Ask your coach for a new one.');
+      }
+      coachUid = found.coachUid;
+    } else {
+      coachUid = await resolveFirestoreUid(INTAKE_COACH_USERNAME);
+    }
     if (!coachUid) {
       return sendError(res, 503, 'intake.coach_not_found', 'Configured intake coach account was not found.');
     }

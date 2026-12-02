@@ -30,6 +30,7 @@ const TEST_PORT = MODE === 'on' ? 39881 : 39882;
 process.env.PORT = String(TEST_PORT);
 process.env.ADMIN_USERNAMES = '';
 process.env.COACH_BRANDING_COACHES = MODE === 'on' ? 'uCoachA' : '';
+process.env.INTAKE_COACH_USERNAME = 'coachb'; // the default intake coach
 
 const BACKEND_DIR = path.join(__dirname, '..');
 const firebasePath = path.join(BACKEND_DIR, 'firebaseAdmin.js');
@@ -241,6 +242,9 @@ function png(w, h) {
 }
 const BRAND = { displayName: 'Iron Coaching', accentColor: '#3d9d73', welcomeText: 'Welcome to the team', slug: 'iron', logo: png(256, 256) };
 const tick = () => new Promise(r => setTimeout(r, 20)); // fire-and-forget refreshes
+const INTAKE = require('./fixtures/intake-calculations.json').berekenClient[0].args[0];
+const intakeBody = brand => ({ intake: INTAKE, consents: { healthData: true, version: 'test' }, ...(brand !== undefined ? { brand } : {}) });
+const leadCount = uid => Object.keys(store[`coaches/${uid}/leads`] || {}).length;
 
 (async () => {
   const results = [];
@@ -266,6 +270,10 @@ const tick = () => new Promise(r => setTimeout(r, 20)); // fire-and-forget refre
       check(`flag off: /api/user/plan for ${who} has no brand key`, r.status === 200 && !('brand' in r.body), r.body);
     }
     check('flag off: no branding data written', !store['coachBrands'] || !Object.keys(store['coachBrands']).length);
+    r = await req('POST', '/api/intake', null, intakeBody());
+    check('flag off: a plain intake still goes to the default coach', r.status === 201 && leadCount('uCoachB') === 1, r.body);
+    r = await req('POST', '/api/intake', null, intakeBody('iron'));
+    check('flag off: a branded intake is refused, not sent to the default coach', r.status === 404 && leadCount('uCoachB') === 1, r.body);
     check('flag off: no tenant tags written', !store['socialTenants'] || !Object.keys(store['socialTenants']).length);
   } else {
     r = await req('GET', '/api/coach/brand', tok('amy'));
@@ -298,6 +306,13 @@ const tick = () => new Promise(r => setTimeout(r, 20)); // fire-and-forget refre
     const logo = await raw(logoPath);
     check('logo served as PNG with a long cache', logo.status === 200 && logo.headers['content-type'] === 'image/png'
       && /immutable/.test(logo.headers['cache-control'] || ''), logo.headers);
+
+    r = await req('POST', '/api/intake', null, intakeBody('iron'));
+    check('branded intake lead goes to coach A', r.status === 201 && leadCount('uCoachA') === 1 && leadCount('uCoachB') === 0, r.body);
+    r = await req('POST', '/api/intake', null, intakeBody());
+    check('plain intake still goes to the default coach', r.status === 201 && leadCount('uCoachB') === 1 && leadCount('uCoachA') === 1, r.body);
+    r = await req('POST', '/api/intake', null, intakeBody('no-such-coach'));
+    check('unknown brand slug → 404, no lead anywhere', r.status === 404 && leadCount('uCoachA') === 1 && leadCount('uCoachB') === 1, r.body);
 
     r = await req('GET', '/api/user/plan', tok('coacha'));
     check('coach sees their own brand in the plan', r.body.brand?.role === 'coach' && r.body.brand?.displayName === 'Iron Coaching', r.body.brand);

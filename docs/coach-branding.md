@@ -60,6 +60,12 @@ uid is never exposed. Validation (`src/coachBrand.js validateBrand`):
 The coach routes always use the uid from the caller's own token; nothing in
 the request can point them at another coach.
 
+`POST /api/intake` takes an optional `brand` (slug). The intake page sends it
+only when `?c=<slug>` loaded a brand, and the lead then goes to that coach's
+leads instead of `INTAKE_COACH_USERNAME`. A slug that doesn't resolve (flag
+off, brand removed, coach off the Coach plan) is refused with 404 rather than
+sent to the default coach.
+
 `GET /api/user/plan` adds `brand: { displayName, accentColor, welcomeText,
 slug, logoPath, role: 'coach' | 'client' }` or `brand: null` (flag on only).
 The lookup has a 1 s timeout; a failure leaves the key out, so the app keeps
