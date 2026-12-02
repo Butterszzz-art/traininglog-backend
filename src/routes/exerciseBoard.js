@@ -12,6 +12,7 @@
 const express = require('express');
 const { profileKey, blockedBy } = require('./profiles');
 const { notify } = require('./notifications');
+const { NO_TENANTS } = require('../socialTenant');
 
 // Canonical lifts and the exercise names that count for them (lowercase,
 // hyphens → spaces, single spaces).
@@ -93,6 +94,8 @@ async function recordExerciseBests(db, { username, workoutId, date, workout }) {
     const prevBest = prev.best && prev.best.e1rm > 0 ? prev.best : null;
     const newBest = !prevBest || set.e1rm > prevBest.e1rm ? { date: day, ...set } : prevBest;
     await ref.set({
+      // Branded coaching tag (src/socialTenant.js), kept across rewrites.
+      ...(prev.tenant ? { tenant: prev.tenant } : {}),
       lift,
       user,
       userName: username,
@@ -100,13 +103,15 @@ async function recordExerciseBests(db, { username, workoutId, date, workout }) {
       best: newBest,
       sessions: Object.fromEntries(kept),
     });
-    if (newBest !== prevBest) await notifyPassed(db, { lift, user, username, from: prevBest ? prevBest.e1rm : 0, to: newBest.e1rm });
+    if (newBest !== prevBest) await notifyPassed(db, { lift, user, username, tenant: prev.tenant || null, from: prevBest ? prevBest.e1rm : 0, to: newBest.e1rm });
   }));
 }
 
 // A new all-time best that jumps over other lifters tells each of them (the
 // closest PASSED_NOTIFY_MAX). Moving off a tie counts; landing on one doesn't.
-async function notifyPassed(db, { lift, user, username, from, to }) {
+// Only people on the same board hear about it: a branded client's tenant, or
+// the public board (no tenant) for everyone else.
+async function notifyPassed(db, { lift, user, username, tenant = null, from, to }) {
   try {
     const snap = await db.collection('exerciseBests')
       .where('lift', '==', lift)
@@ -115,7 +120,9 @@ async function notifyPassed(db, { lift, user, username, from, to }) {
       .orderBy('bestE1rm', 'desc')
       .limit(PASSED_NOTIFY_MAX + 1)
       .get();
-    const passed = snap.docs.map(d => d.data()).filter(d => d.user !== user).map(d => d.user);
+    const passed = snap.docs.map(d => d.data())
+      .filter(d => d.user !== user && (d.tenant || null) === tenant)
+      .map(d => d.user);
     await notify(db, {
       to: passed.slice(0, PASSED_NOTIFY_MAX), type: 'exercise_passed', actor: user, actorName: username,
       text: `passed you on the ${LIFTS[lift].label} board`, data: { lift, label: LIFTS[lift].label },
@@ -136,7 +143,7 @@ function bestInRange(data, range, now = new Date()) {
   return top;
 }
 
-function createExerciseBoardRouter({ db, firebaseEnabled, sendError, sendSuccess }) {
+function createExerciseBoardRouter({ db, firebaseEnabled, sendError, sendSuccess, tenants = NO_TENANTS }) {
   const router = express.Router();
 
   // GET /?lift=squat&range=weekly|monthly|all
@@ -145,8 +152,13 @@ function createExerciseBoardRouter({ db, firebaseEnabled, sendError, sendSuccess
     const lift = LIFTS[req.query.lift] ? req.query.lift : 'squat';
     const range = ['weekly', 'monthly', 'all'].includes(req.query.range) ? req.query.range : 'weekly';
     try {
+      // A branded client sees their coach's board only (docs/coach-branding.md);
+      // everyone else sees the public board, as before.
+      const tenant = tenants.enabled ? await tenants.activeOf(req.user?.username) : null;
+      let query = db.collection('exerciseBests').where('lift', '==', lift);
+      if (tenant) query = query.where('tenant', '==', tenant);
       const [snap, blocked] = await Promise.all([
-        db.collection('exerciseBests').where('lift', '==', lift).orderBy('bestE1rm', 'desc').limit(SCAN).get(),
+        query.orderBy('bestE1rm', 'desc').limit(SCAN).get(),
         blockedBy(db, req.user?.username),
       ]);
       const items = snap.docs

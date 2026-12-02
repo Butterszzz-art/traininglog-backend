@@ -27,6 +27,7 @@ const express = require('express');
 const { profileKey, cleanText, containsObjectionable, blockedBy, isBlockedEitherWay } = require('./profiles');
 const { pairId } = require('./friends');
 const { notify } = require('./notifications');
+const { NO_TENANTS } = require('../socialTenant');
 const {
   cleanMeal, mealText, parseMealPhoto, saveMealPhoto, readMealPhoto, deleteMealPhotos, postPhotoId,
 } = require('../mealShare');
@@ -89,7 +90,7 @@ function cleanShare(value) {
 
 function createGroupsRouter({
   db, FieldValue, firebaseEnabled, sendError, sendSuccess, adminUsernames = [],
-  objectionableTerms = [], notifyModerators = async () => {},
+  objectionableTerms = [], notifyModerators = async () => {}, tenants = NO_TENANTS,
 }) {
   const router = express.Router();
   const admins = new Set(adminUsernames.map(u => String(u).trim().toLowerCase()).filter(Boolean));
@@ -143,6 +144,14 @@ function createGroupsRouter({
     };
   }
 
+  // Branded coaching (docs/coach-branding.md): a group made by someone in a
+  // tenant belongs to that tenant, and only its members' tenant can see or
+  // join it. Always false while branding is off.
+  async function outsideTenant(me, data) {
+    if (!tenants.enabled) return false;
+    return (await tenants.activeOf(me)) !== tenants.activeTenant(data && data.tenant);
+  }
+
   async function loadGroup(id) {
     if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) return null;
     const snap = await groups().doc(id).get();
@@ -175,9 +184,13 @@ function createGroupsRouter({
   router.get('/', async (req, res) => {
     try {
       const me = req.me;
+      const myTenant = tenants.enabled ? await tenants.activeOf(me) : null;
+      const recentQuery = myTenant
+        ? groups().where('tenant', '==', myTenant).orderBy('lastActivityAt', 'desc')
+        : groups().orderBy('lastActivityAt', 'desc');
       const [mineSnap, recentSnap, blocked] = await Promise.all([
         groups().where('members', 'array-contains', me).get(),
-        groups().orderBy('lastActivityAt', 'desc').limit(DISCOVER_LIMIT).get(),
+        recentQuery.limit(DISCOVER_LIMIT).get(),
         blockedBy(db, me),
       ]);
       const seen = new Set();
@@ -187,6 +200,7 @@ function createGroupsRouter({
         seen.add(doc.id);
         const data = doc.data();
         if (data.owner !== me && blocked.includes(data.owner)) return;
+        if (tenants.enabled && tenants.activeTenant(data.tenant) !== myTenant) return;
         list.push(shapeGroup(doc.id, data, me));
       });
       return sendSuccess(res, 200, { groups: list });
@@ -215,9 +229,16 @@ function createGroupsRouter({
       const requested = Array.isArray(req.body?.members) ? req.body.members.slice(0, MEMBERS_MAX) : [];
       const invitees = await resolveInvitees(me, requested);
       if (invitees.error) return sendError(res, 422, 'groups.not_friends', invitees.error);
+      for (const key of Object.keys(invitees.names)) {
+        if (await tenants.crossTenant(me, key)) {
+          return sendError(res, 422, 'groups.not_friends', `You can only add friends. @${invitees.names[key]} isn’t on your friends list.`);
+        }
+      }
 
       const memberNames = { [me]: req.user.username, ...invitees.names };
+      const tenant = tenants.enabled ? await tenants.activeOf(me) : null;
       const data = {
+        ...(tenant ? { tenant } : {}),
         name,
         nameLower: name.toLowerCase(),
         goal,
@@ -251,6 +272,7 @@ function createGroupsRouter({
       if (me !== group.data.owner && await isBlockedEitherWay(db, me, group.data.owner)) {
         return sendError(res, 404, 'groups.not_found', 'That group no longer exists.');
       }
+      if (await outsideTenant(me, group.data)) return sendError(res, 404, 'groups.not_found', 'That group no longer exists.');
       const result = await db.runTransaction(async tx => {
         const snap = await tx.get(group.ref);
         if (!snap.exists) return { status: 404 };
@@ -321,6 +343,9 @@ function createGroupsRouter({
       }
       const invitees = await resolveInvitees(me, [req.body.username]);
       if (invitees.error) return sendError(res, 422, 'groups.not_friends', invitees.error);
+      if (await outsideTenant(target, group.data)) {
+        return sendError(res, 422, 'groups.not_friends', `You can only add friends. @${String(req.body.username).slice(0, 64)} isn’t on your friends list.`);
+      }
       if ((group.data.members || []).length >= MEMBERS_MAX) {
         return sendError(res, 422, 'groups.full', 'This group is full.');
       }
@@ -367,6 +392,7 @@ function createGroupsRouter({
       if (!(group.data.members || []).includes(me) && !req.isAdmin) {
         return sendError(res, 403, 'groups.not_member', 'Join the group to see its posts.');
       }
+      if (!req.isAdmin && await outsideTenant(me, group.data)) return sendError(res, 404, 'groups.not_found', 'That group no longer exists.');
       let query = posts().where('groupId', '==', group.ref.id).orderBy('createdAt', 'desc');
       const before = req.query.before ? new Date(String(req.query.before)) : null;
       if (before && !Number.isNaN(before.getTime())) query = query.startAfter(before);
@@ -392,6 +418,7 @@ function createGroupsRouter({
       if (!(group.data.members || []).includes(me)) {
         return sendError(res, 403, 'groups.not_member', 'Join the group to post.');
       }
+      if (await outsideTenant(me, group.data)) return sendError(res, 404, 'groups.not_found', 'That group no longer exists.');
       const text = cleanPostText(req.body?.text);
       const share = req.body?.share ? cleanShare(req.body.share) : null;
       if (req.body?.share && !share) return sendError(res, 422, 'groups.invalid_share', 'That item can’t be shared.');

@@ -73,7 +73,11 @@ function createSocialTenants({ db, flag = BRANDING_OFF, clock = () => new Date()
     if (key) await ref(key).delete();
   }
 
-  return { enabled: flag.anyEnabled, activeOf, activeMap, crossTenant, set, forget };
+  // A tenant value stored on another record (a group), or null when it no
+  // longer counts.
+  const activeTenant = t => active(t);
+
+  return { enabled: flag.anyEnabled, activeOf, activeMap, crossTenant, activeTenant, set, forget };
 }
 
 // Default for routers built without tenants (tests, flag off): never scopes.
@@ -82,6 +86,7 @@ const NO_TENANTS = Object.freeze({
   activeOf: async () => null,
   activeMap: async usernames => new Map((usernames || []).map(u => [profileKey(u), null]).filter(([k]) => k)),
   crossTenant: async () => false,
+  activeTenant: () => null,
   set: async () => false,
   forget: async () => {},
 });

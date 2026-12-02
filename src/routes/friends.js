@@ -16,6 +16,7 @@
 const express = require('express');
 const { profileKey, isBlockedEitherWay } = require('./profiles');
 const { notify } = require('./notifications');
+const { NO_TENANTS } = require('../socialTenant');
 
 const MAX_FRIENDS = 500;
 const MAX_PENDING_OUT = 50;
@@ -29,7 +30,7 @@ function pairId(a, b) {
   return a < b ? `${a}__${b}` : `${b}__${a}`;
 }
 
-function createFriendsRouter({ db, FieldValue, firebaseEnabled, sendError, sendSuccess }) {
+function createFriendsRouter({ db, FieldValue, firebaseEnabled, sendError, sendSuccess, tenants = NO_TENANTS }) {
   const router = express.Router();
   const friendships = () => db.collection('friendships');
 
@@ -67,7 +68,15 @@ function createFriendsRouter({ db, FieldValue, firebaseEnabled, sendError, sendS
   router.get('/', async (req, res) => {
     try {
       const me = profileKey(req.user.username);
-      const rows = (await listFor(me)).map(d => shape(me, d));
+      let docs = await listFor(me);
+      // Branded coaching (docs/coach-branding.md): people outside your
+      // tenant drop off the list. Skipped entirely while branding is off.
+      if (tenants.enabled && docs.length) {
+        const map = await tenants.activeMap([me, ...docs.map(d => d.users.find(u => u !== me)).filter(Boolean)]);
+        const mine = map.get(me) || null;
+        docs = docs.filter(d => (map.get(d.users.find(u => u !== me)) || null) === mine);
+      }
+      const rows = docs.map(d => shape(me, d));
       const byName = (x, y) => x.username.localeCompare(y.username);
       return sendSuccess(res, 200, {
         friends: rows.filter(r => r.status === 'accepted').map(({ username, since }) => ({ username, since })).sort(byName),
@@ -92,7 +101,7 @@ function createFriendsRouter({ db, FieldValue, firebaseEnabled, sendError, sendS
       const account = await lookupAccount(target);
       // A block either way looks like "no such user" so the sender can't tell
       // they've been blocked.
-      if (!account || await isBlockedEitherWay(db, me, target)) {
+      if (!account || await isBlockedEitherWay(db, me, target) || await tenants.crossTenant(me, target)) {
         return sendError(res, 404, 'friends.not_found', 'No user found with that username.');
       }
 
@@ -151,7 +160,7 @@ function createFriendsRouter({ db, FieldValue, firebaseEnabled, sendError, sendS
       const other = profileKey(req.params.username);
       if (!other) return sendError(res, 422, 'friends.invalid_username', 'Invalid username.');
       const { ref, data } = await pendingTo(me, other);
-      if (!data || data.recipient !== me) return sendError(res, 404, 'friends.no_request', 'That friend request no longer exists.');
+      if (!data || data.recipient !== me || await tenants.crossTenant(me, other)) return sendError(res, 404, 'friends.no_request', 'That friend request no longer exists.');
       await ref.set({ status: 'accepted', respondedAt: FieldValue.serverTimestamp() }, { merge: true });
       await notify(db, { to: other, type: 'friend_accepted', actor: me, actorName: req.user.username, text: 'accepted your friend request' });
       return sendSuccess(res, 200, { status: 'accepted', username: data.names?.[other] || other });
