@@ -98,6 +98,31 @@
       "collectionGroup": "dailyMissions",
       "fieldPath": "state",
       "indexes": []
+    },
+    {
+      "collectionGroup": "exerciseBests",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "lift", "order": "ASCENDING" },
+        { "fieldPath": "tenant", "order": "ASCENDING" },
+        { "fieldPath": "bestE1rm", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "users",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "tenant", "order": "ASCENDING" },
+        { "fieldPath": "totalVolume", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "groups",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "tenant", "order": "ASCENDING" },
+        { "fieldPath": "lastActivityAt", "order": "DESCENDING" }
+      ]
     }
   ]
 }

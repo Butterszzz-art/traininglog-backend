@@ -27,6 +27,10 @@ const { createStripePurchases, checkoutSessionParams } = require('./src/stripePu
 const { loadAppleIapConfig, describeAppleIapConfig } = require('./src/config/appleIap');
 const { createCoachCodes, formatCode } = require('./src/coachCode');
 const coachGuide = require('./src/coachGuide');
+const { createBrandingFlag } = require('./src/brandingFlag');
+const { createCoachBrands, publicBrand } = require('./src/coachBrand');
+const { createSocialTenants } = require('./src/socialTenant');
+const { createCoachBrandRouter, createPublicBrandRouter } = require('./src/routes/brand');
 const fs = require('fs');
 const path = require('path');
 const { createModerationNotifier } = require('./src/moderationEmail');
@@ -499,6 +503,8 @@ app.use('/api/client/checkin-photos', express.json({ limit: '7mb' }));
 // A coach adds check-in photos one at a time (~450 KB each as a data URL).
 app.use(/^\/api\/coach\/clients\/[^/]+\/checkin-photos\//, express.json({ limit: '1mb' }));
 app.use('/api/ai/coach', express.json({ limit: '1mb' }));
+// A coach's brand carries the logo as a data URL (≤ 300 KB → ~410 KB JSON).
+app.use('/api/coach/brand', express.json({ limit: '1mb' }));
 // A meal photo for AI logging (≤ 3 MB as base64 → ~4 MB JSON).
 app.use('/api/ai/food-photo', express.json({ limit: '5mb' }));
 app.use(express.json({ limit: '256kb' }));
@@ -665,6 +671,57 @@ const coachCodes = createCoachCodes({
   },
 });
 
+// Per-coach branding (docs/coach-branding.md), off unless COACH_BRANDING_COACHES
+// lists the coach (or is "*"). With it off nothing below reads Firestore and
+// GET /api/user/plan has no `brand` key, exactly as before branding existed.
+const brandingFlag = createBrandingFlag(process.env.COACH_BRANDING_COACHES);
+const coachBrands = createCoachBrands({ db, flag: brandingFlag });
+const socialTenants = createSocialTenants({ db, flag: brandingFlag });
+const BRAND_LOOKUP_TIMEOUT_MS = 1000;
+
+// The brand this user sees ({ role, coachUid, brand } or null), and keeps
+// their social tenant tag in step with it. Never throws: a failed or slow
+// lookup reads as "no brand" and leaves the tenant tag as it was.
+async function brandForUser(uid, username, { isCoach }) {
+  if (!brandingFlag.anyEnabled || !uid) return null;
+  let timer;
+  try {
+    const resolved = await Promise.race([
+      coachBrands.resolveFor(uid, { isCoach, coachIsActive: coachUid => coachCodes.coachIsActive(coachUid) }),
+      new Promise((_r, reject) => { timer = setTimeout(() => reject(new Error('brand lookup timed out')), BRAND_LOOKUP_TIMEOUT_MS); }),
+    ]);
+    const tenant = resolved && resolved.role === 'client' ? resolved.coachUid : null;
+    if (username) {
+      await socialTenants.set({ uid, username, tenant })
+        .catch(err => console.error('[brand] tenant sync failed:', err.message));
+    }
+    return resolved;
+  } catch (err) {
+    console.error('[brand] lookup failed:', err.message);
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// After a link changes (unlink, leave, code redeemed): bring the client's
+// tenant tag up to date. Fire-and-forget; the next plan read also does it.
+function refreshClientBrand(clientUid) {
+  if (!brandingFlag.anyEnabled || !clientUid) return;
+  usernameForUid(clientUid)
+    .then(username => brandForUser(clientUid, username, { isCoach: false }))
+    .catch(err => console.error('[brand] client refresh failed:', err.message));
+}
+
+// A coach saved or removed their brand: refresh every linked client.
+async function refreshCoachClients(coachUid) {
+  const snap = await db.collection(`coaches/${coachUid}/clients`).where('status', '==', 'active').get();
+  for (const d of snap.docs) {
+    const username = await usernameForUid(d.id);
+    await brandForUser(d.id, username, { isCoach: false });
+  }
+}
+
 // AI usage metering (src/aiMeter.js, limits in src/config/aiLimits.js):
 // replaces the old "AI = paid only" gate. Free accounts get a few AI uses a
 // month; paid plans get fair-use caps. Accounts not yet migrated to Firestore
@@ -714,9 +771,18 @@ app.get('/api/user/plan', authenticateToken, async (req, res) => {
     const uid = firebaseEnabled && req.user?.username ? await resolveFirestoreUid(req.user.username) : null;
     const clientPro = uid ? await syncClientPro(uid, 'plan read') : null;
     const info = await getUserPlanInfo(req.user?.username);
+    // `brand` only exists while branding is on (docs/coach-branding.md):
+    // with the flag off the response is exactly what it was before.
+    const extra = {};
+    if (brandingFlag.anyEnabled && uid) {
+      const resolved = await brandForUser(uid, req.user.username, { isCoach: info.plan === 'coach' });
+      if (resolved !== undefined) {
+        extra.brand = resolved ? { ...publicBrand(resolved.brand), role: resolved.role } : null;
+      }
+    }
     // `admin` lets the app unlock paid features for admins without
     // pretending they hold a subscription.
-    return res.json({ ...info, clientPro, admin: planAccess.isAdmin(req.user?.username) });
+    return res.json({ ...info, clientPro, admin: planAccess.isAdmin(req.user?.username), ...extra });
   } catch (err) {
     console.error('[GET /api/user/plan]', err.message);
     // Not a 200 "free": the app would overwrite a paying user's cached plan.
@@ -1031,6 +1097,8 @@ async function deleteFirestoreAccount(uid, username, email) {
     await db.collection(`users/${d.id}/coachAssignment`).doc(uid).delete();
   }
   await coachCodes.removeForCoach(uid); // their coach code stops working
+  await coachBrands.remove(uid); // brand, logo and slug
+  await socialTenants.forget(username);
   await db.recursiveDelete(db.collection('users').doc(uid));
   await db.recursiveDelete(db.collection('coaches').doc(uid)); // no-op if this user never coached anyone
   await db.collection('usernames').doc(String(username).toLowerCase()).delete();
@@ -3933,6 +4001,7 @@ async function unlinkCoachClient(coachUid, clientUid) {
   await endPhotoSharing(coachUid, clientUid);
   // Pro from this coach's code ends with the link.
   await coachCodes.verify(clientUid).catch(err => console.error('[unlinkCoachClient] coach code check failed:', err.message));
+  refreshClientBrand(clientUid); // the coach's brand and tenant go with the link
 }
 
 // GET /api/client/coach-sharing — the athlete's switches for what linked
@@ -4393,6 +4462,7 @@ app.delete('/api/client/coaches/:coachUid', authenticateToken, async (req, res) 
     // Pro from this coach's code ends with the link.
     await coachCodes.verify(clientUid).catch(err => console.error('[client leave] coach code check failed:', err.message));
     await syncClientPro(clientUid, 'client left coach'); // revokes Client Pro
+    refreshClientBrand(clientUid);
 
     await coachNotifications.coachLeftByClient(db, {
       coachUsername: invite.get('coachUsername') || await usernameForUid(coachUid),
@@ -4544,6 +4614,7 @@ app.post('/api/client/coach-code', authenticateToken, coachCodeRedeemLimiter, as
     }
 
     await coachCodes.grant(clientUid, { coachUid, coachUsername, code });
+    refreshClientBrand(clientUid);
     return sendSuccess(res, 200, { coachUsername, coachUid, plan: 'pro', linked: true, alreadyLinked });
   } catch (err) {
     console.error('POST /api/client/coach-code failed:', err);
@@ -4880,7 +4951,20 @@ app.post('/api/intake', intakeLimiter, async (req, res) => {
       at: FieldValue.serverTimestamp(),
     };
 
-    const coachUid = await resolveFirestoreUid(INTAKE_COACH_USERNAME);
+    // A branded intake link (intake/?c=<slug>, docs/coach-branding.md) sends
+    // the lead to that coach. The page only sends `brand` when it showed the
+    // coach's brand, so a slug that no longer resolves is refused rather than
+    // landing in the default coach's leads.
+    let coachUid = null;
+    if (req.body?.brand != null) {
+      const found = brandingFlag.anyEnabled ? await coachBrands.bySlug(req.body.brand) : null;
+      if (!found || !(await coachCodes.coachIsActive(found.coachUid))) {
+        return sendError(res, 404, 'intake.brand_not_found', 'This intake link is no longer active. Ask your coach for a new one.');
+      }
+      coachUid = found.coachUid;
+    } else {
+      coachUid = await resolveFirestoreUid(INTAKE_COACH_USERNAME);
+    }
     if (!coachUid) {
       return sendError(res, 503, 'intake.coach_not_found', 'Configured intake coach account was not found.');
     }
@@ -5698,7 +5782,7 @@ const friendsWriteLimiter = rateLimit({
   message: { success: false, error: { code: 'friends.rate_limited', message: 'Too many friend requests. Try again shortly.' } }
 });
 app.use('/api/friends', authenticateToken, friendsLimiter, friendsWriteLimiter, createFriendsRouter({
-  db, FieldValue, firebaseEnabled, sendError, sendSuccess,
+  db, FieldValue, firebaseEnabled, sendError, sendSuccess, tenants: socialTenants,
 }));
 // Community groups (members, posts, shared programs, reports) — see
 // src/routes/groups.js. Reads are polled when a group is open, so only
@@ -5719,7 +5803,7 @@ const groupsWriteLimiter = rateLimit({
   message: { success: false, error: { code: 'groups.rate_limited', message: 'You’re posting too fast. Try again shortly.' } }
 });
 app.use('/api/groups', authenticateToken, groupsLimiter, groupsWriteLimiter, createGroupsRouter({
-  db, FieldValue, firebaseEnabled, sendError, sendSuccess,
+  db, FieldValue, firebaseEnabled, sendError, sendSuccess, tenants: socialTenants,
   adminUsernames: (process.env.PROFILE_ADMINS || '').split(','),
   objectionableTerms: OBJECTIONABLE_TERMS,
   notifyModerators,
@@ -5742,7 +5826,7 @@ const socialWriteLimiter = rateLimit({
   message: { success: false, error: { code: 'social.rate_limited', message: 'You’re posting too fast. Try again shortly.' } }
 });
 app.use('/api/feed', authenticateToken, socialLimiter, socialWriteLimiter, createFeedRouter({
-  db, FieldValue, firebaseEnabled, sendError, sendSuccess,
+  db, FieldValue, firebaseEnabled, sendError, sendSuccess, tenants: socialTenants,
   adminUsernames: (process.env.PROFILE_ADMINS || '').split(','),
   objectionableTerms: OBJECTIONABLE_TERMS,
   notifyModerators,
@@ -5771,7 +5855,7 @@ app.use('/api/shares', authenticateToken, socialLimiter, socialWriteLimiter, cre
   db, firebaseEnabled, sendError, sendSuccess, objectionableTerms: OBJECTIONABLE_TERMS,
 }));
 app.use('/api/leaderboard/exercises', authenticateToken, socialLimiter, createExerciseBoardRouter({
-  db, firebaseEnabled, sendError, sendSuccess,
+  db, firebaseEnabled, sendError, sendSuccess, tenants: socialTenants,
 }));
 // In-app notifications (friend requests, shares, groups, friends' posts,
 // leaderboard moves) — see src/routes/notifications.js. The app polls GET.
@@ -5947,6 +6031,25 @@ const formCheckRouters = formChecks.createRouters({
 app.use('/api/client/form-checks', authenticateToken, checkInCommentLimiter, commentsAvailable, formCheckRouters.client);
 app.use('/api/coach/form-checks', authenticateToken, requireCoachPlan, checkInCommentLimiter, commentsAvailable, formCheckRouters.coach);
 
+// ── Coach branding (src/routes/brand.js, docs/coach-branding.md) ─────────────
+// Off entirely (404, as if the routes did not exist) unless the flag is on.
+const brandingAvailable = (_req, res, next) => (brandingFlag.anyEnabled
+  ? next()
+  : sendError(res, 404, 'brand.not_available', 'Branding is not available.'));
+const brandLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, error: { code: 'brand.rate_limited', message: 'Too many requests. Try again in a minute.' } }
+});
+app.use('/api/coach/brand', brandingAvailable, authenticateToken, requireCoachPlan, brandLimiter, createCoachBrandRouter({
+  brands: coachBrands, flag: brandingFlag, resolveCallerUid, sendError, sendSuccess,
+  onChange: refreshCoachClients,
+}));
+app.use('/api/brand', brandingAvailable, brandLimiter, createPublicBrandRouter({ brands: coachBrands, sendError, sendSuccess }));
+
+leaderboardRoute.setViewerTenant(username => socialTenants.activeOf(username));
 app.use('/', leaderboardRoute);
 
 // ── Exercise library ─────────────────────────────────────────────────────────

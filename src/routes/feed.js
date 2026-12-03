@@ -16,6 +16,7 @@ const express = require('express');
 const { profileKey, cleanText, containsObjectionable, blockedBy } = require('./profiles');
 const { cleanPostText } = require('./groups');
 const { notify } = require('./notifications');
+const { NO_TENANTS } = require('../socialTenant');
 
 const POST_TYPES = new Set(['update', 'pr', 'workout']);
 const REPORT_REASONS = new Set(['inappropriate', 'harassment', 'spam', 'other']);
@@ -56,7 +57,7 @@ function cleanWorkoutSummary(w) {
 
 function createFeedRouter({
   db, FieldValue, firebaseEnabled, sendError, sendSuccess, adminUsernames = [],
-  objectionableTerms = [], notifyModerators = async () => {},
+  objectionableTerms = [], notifyModerators = async () => {}, tenants = NO_TENANTS,
 }) {
   const router = express.Router();
   const admins = new Set(adminUsernames.map(u => String(u).trim().toLowerCase()).filter(Boolean));
@@ -99,7 +100,15 @@ function createFeedRouter({
     try {
       const me = req.me;
       const [friends, blocked] = await Promise.all([friendKeys(me), blockedBy(db, me)]);
-      const authors = [me, ...friends.filter(f => !blocked.includes(f))];
+      let visible = friends.filter(f => !blocked.includes(f));
+      // Branded coaching (docs/coach-branding.md): friends only count inside
+      // the same tenant. Skipped entirely while branding is off.
+      if (tenants.enabled && visible.length) {
+        const map = await tenants.activeMap([me, ...visible]);
+        const mine = map.get(me) || null;
+        visible = visible.filter(f => (map.get(f) || null) === mine);
+      }
+      const authors = [me, ...visible];
       const before = req.query.before ? new Date(String(req.query.before)) : null;
       const chunks = [];
       for (let i = 0; i < authors.length; i += IN_CHUNK) chunks.push(authors.slice(i, i + IN_CHUNK));

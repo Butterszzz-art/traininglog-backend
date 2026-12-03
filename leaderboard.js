@@ -8,6 +8,12 @@ const router = express.Router();
 
 const LEADERBOARD_SIZE = 100;
 
+// Branded coaching (docs/coach-branding.md): server.js sets this so a branded
+// client's leaderboard only lists their coach's community. Untouched (always
+// null) while branding is off.
+let viewerTenant = async () => null;
+router.setViewerTenant = fn => { viewerTenant = fn; };
+
 const airtableApiKey = process.env.AIRTABLE_API_TOKEN || process.env.AIRTABLE_TOKEN || process.env.AIRTABLE_API_KEY;
 const airtableBaseId = process.env.AIRTABLE_BASE_ID;
 const airtableEnabled = Boolean(airtableApiKey && airtableBaseId);
@@ -38,9 +44,10 @@ function parseMaybeJson(input) {
 // still holds real data for usernames that haven't reclaimed their account
 // yet. Reading Airtable alone here silently dropped every migrated user's
 // volume once their workouts moved to Firestore.
-router.get('/leaderboard', authenticateToken, async (_req, res) => {
+router.get('/leaderboard', authenticateToken, async (req, res) => {
   try {
     const leaderboardMap = new Map();
+    const tenant = firebaseEnabled ? await viewerTenant(req.user && req.user.username).catch(() => null) : null;
 
     if (firebaseEnabled) {
       // users/{uid}.totalVolume / workoutCount are maintained at write time by
@@ -48,7 +55,9 @@ router.get('/leaderboard', authenticateToken, async (_req, res) => {
       // (LEADERBOARD_SIZE reads) instead of scanning every user's every
       // workout. Existing data needs a one-off
       // `node scripts/backfill-leaderboard-totals.js` to populate them.
-      const topSnap = await db.collection('users')
+      let top = db.collection('users');
+      if (tenant) top = top.where('tenant', '==', tenant);
+      const topSnap = await top
         .orderBy('totalVolume', 'desc')
         .limit(LEADERBOARD_SIZE)
         .get();
@@ -63,7 +72,7 @@ router.get('/leaderboard', authenticateToken, async (_req, res) => {
       });
     }
 
-    if (airtableEnabled) {
+    if (airtableEnabled && !tenant) {
       try {
         const records = await base('Workouts')
           .select({ fields: ['Username', 'SessionVolume', 'WorkoutJSON'], pageSize: 100 })

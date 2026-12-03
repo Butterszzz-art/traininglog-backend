@@ -179,6 +179,20 @@ service cloud.firestore {
     match /calendarFeedOwners/{user} {
       allow read, write: if false;
     }
+    // Coach branding and tenant tags — server-only, see src/coachBrand.js and
+    // src/socialTenant.js. Logos reach the public through /api/brand only.
+    match /coachBrands/{coachUid} {
+      allow read, write: if false;
+    }
+    match /brandLogos/{brandId} {
+      allow read, write: if false;
+    }
+    match /brandSlugs/{slug} {
+      allow read, write: if false;
+    }
+    match /socialTenants/{username} {
+      allow read, write: if false;
+    }
     // Everything else: deny by default.
     match /{document=**} {
       allow read, write: if false;
