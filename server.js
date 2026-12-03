@@ -651,6 +651,9 @@ async function getUserPlanInfo(username, opts = {}) {
       // Founder Lifetime holder (either store): the app warns before they
       // start a Pro subscription they don't need.
       founderLifetime: u.founderLifetime === true,
+      // End of all the user's pass time, stacked passes included (null when
+      // none): "Pro (Meet Pass) until …" and the date a new pass runs to.
+      passUntil: await grants.accessUntil(uid).then(d => (d && d > new Date() ? d.toISOString() : null)).catch(() => null),
       ai: await aiUsageFor(uid, effective),
       coachPro, // { status: 'active' | 'paused' | 'revoked', coachUsername } or null
     };
