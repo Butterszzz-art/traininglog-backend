@@ -17,6 +17,16 @@
 //                                 appleNotifications/{notificationUUID}
 //   GET  /status          (none)  { enabled, environment, bundleId, productIds }
 //
+// Product kinds (STORE-6):
+//   subscription  auto-renewable (Pro/Coach, monthly/annual, Founding Coach)
+//                 → applyEntitlement(), same as Stripe subscriptions
+//   pass          non-renewing subscription (Meet Pass 8 weeks, Prep Pass
+//                 16 weeks) → src/grants.js grantPass, keyed by transactionId
+//   lifetime      non-consumable (Founder Lifetime) → src/grants.js
+// Passes and Lifetime share src/grants.js with Stripe, and the capped offers
+// (Lifetime 100, Founding Coach 50) share offerCounters/{offerId}. Every
+// one-time purchase is recorded at users/{uid}/purchases/{transactionId}.
+//
 // Verification: every JWS is checked up to Apple Root CA - G3 by Apple's own
 // library. Production AND sandbox are accepted (production first) — App
 // Review and TestFlight always buy in the sandbox, so a production-only
@@ -27,13 +37,31 @@ const crypto = require('crypto');
 // The off-season product (PAY2-10 D) is Pro annual at the same level in the
 // same group; its introductory offer (pay up front, 1 year) is the
 // first-year price. Buying it marks the off-season offer redeemed.
+// offerId: the capped offer the product counts toward (offerCounters).
 const PRODUCT_PLAN_MAP = {
   'com.pocketcoach.app.pro.monthly':   { plan: 'pro',   billingCycle: 'monthly', kind: 'subscription' },
   'com.pocketcoach.app.pro.annual':    { plan: 'pro',   billingCycle: 'annual',  kind: 'subscription' },
   'com.pocketcoach.app.pro.annual.offseason': { plan: 'pro', billingCycle: 'annual', kind: 'subscription', offer: 'offseason' },
   'com.pocketcoach.app.coach.monthly': { plan: 'coach', billingCycle: 'monthly', kind: 'subscription' },
   'com.pocketcoach.app.coach.annual':  { plan: 'coach', billingCycle: 'annual',  kind: 'subscription' },
+  'com.pocketcoach.app.coach.founding.monthly': {
+    plan: 'coach', billingCycle: 'monthly', kind: 'subscription', cap: 50, offerId: 'founding-coach', product: 'founding-coach',
+  },
+  'com.pocketcoach.app.pass.meet': { plan: 'pro', kind: 'pass', passWeeks: 8, source: 'meet_pass', product: 'meet-pass' },
+  'com.pocketcoach.app.pass.prep': { plan: 'pro', kind: 'pass', passWeeks: 16, source: 'prep_pass', product: 'prep-pass' },
+  'com.pocketcoach.app.lifetime':  { plan: 'pro', kind: 'lifetime', cap: 100, offerId: 'lifetime', product: 'lifetime' },
 };
+
+// Product ids by kind, for the app (GET /api/payments/config → apple.products).
+function catalogFor(map = PRODUCT_PLAN_MAP) {
+  const out = { subscriptions: [], passes: [], lifetime: [] };
+  for (const [id, p] of Object.entries(map)) {
+    if (p.kind === 'pass') out.passes.push(id);
+    else if (p.kind === 'lifetime') out.lifetime.push(id);
+    else out.subscriptions.push(id);
+  }
+  return out;
+}
 
 // Builds one SignedDataVerifier per environment we accept, production first.
 // Production needs the app's numeric Apple ID (App Store Connect → App
@@ -70,7 +98,9 @@ async function verifyWithAny(verifiers, method, jws) {
 //   downgrade  back to free (revoked: refunded/revoked, ends at once)
 //   record     no access change; store auto-renew / next-plan state
 //   ignore     nothing to do (TEST, price notices, …)
-const GRANT_TYPES = new Set(['SUBSCRIBED', 'DID_RENEW', 'OFFER_REDEEMED', 'RENEWAL_EXTENDED']);
+// ONE_TIME_CHARGE: a non-renewing or non-consumable purchase (passes,
+// Lifetime).
+const GRANT_TYPES = new Set(['SUBSCRIBED', 'DID_RENEW', 'OFFER_REDEEMED', 'RENEWAL_EXTENDED', 'ONE_TIME_CHARGE']);
 function actionForNotification(notificationType, subtype) {
   if (GRANT_TYPES.has(notificationType)) return { kind: 'grant' };
   if (notificationType === 'DID_CHANGE_RENEWAL_PREF') {
@@ -112,7 +142,7 @@ function createAppleIapRouter({
   db, enabled, verifiers, applyEntitlement, resolveUid, authenticate, sendError, sendSuccess,
   bundleId = null, environment = 'production',
   productPlanMap = PRODUCT_PLAN_MAP, now = () => Date.now(), randomUUID = () => crypto.randomUUID(),
-  markOfferRedeemed = async () => {}, log = console,
+  markOfferRedeemed = async () => {}, grants = null, log = console,
 }) {
   const router = express.Router();
   const users = () => db.collection('users');
@@ -127,6 +157,63 @@ function createAppleIapRouter({
     } catch (err) {
       log.warn('[Apple IAP] could not mark offer redeemed:', err.message);
     }
+  }
+
+  // Capped offer (Founding Coach, Lifetime): counted once per
+  // originalTransactionId. Never fails the purchase itself.
+  async function countCapped(mapped, tx) {
+    if (!mapped.offerId || !grants) return;
+    try {
+      await grants.claimSlot(mapped.offerId, `apple_${tx.originalTransactionId || tx.transactionId}`);
+    } catch (err) {
+      log.warn(`[Apple IAP] could not count ${mapped.offerId} purchase:`, err.message);
+    }
+  }
+
+  const passEntId = tx => `pass_apple_${tx.transactionId}`;
+
+  function purchaseRef(uid, tx) {
+    return users().doc(uid).collection('purchases').doc(String(tx.transactionId));
+  }
+
+  // Pass or Lifetime: grant (idempotent per transaction) and record it.
+  // Returns { active, plan, accessUntil? }.
+  async function grantOneTime(uid, mapped, tx) {
+    if (!grants) throw new Error('One-time purchases are not configured');
+    const environment = tx.environment || null;
+    let out;
+    if (mapped.kind === 'pass') {
+      out = await grants.grantPass(uid, {
+        source: mapped.source, weeks: mapped.passWeeks, id: passEntId(tx), rail: 'apple',
+        ref: String(tx.originalTransactionId || tx.transactionId), transactionId: tx.transactionId,
+        purchasedAt: tx.purchaseDate ? new Date(Number(tx.purchaseDate)) : null,
+      });
+    } else {
+      out = await grants.grantLifetime(uid, { rail: 'apple', ref: String(tx.originalTransactionId || tx.transactionId), transactionId: tx.transactionId });
+      await countCapped(mapped, tx);
+    }
+    await purchaseRef(uid, tx).set({
+      productId: tx.productId, kind: mapped.kind, transactionId: String(tx.transactionId),
+      originalTransactionId: String(tx.originalTransactionId || tx.transactionId),
+      purchasedAt: isoOrNull(tx.purchaseDate), environment, status: 'granted',
+      entitlementId: mapped.kind === 'pass' ? passEntId(tx) : 'founder_lifetime',
+      ...(out.startsAt && out.expiresAt ? { startsAt: out.startsAt.toISOString(), expiresAt: out.expiresAt.toISOString() } : {}),
+    }, { merge: true });
+    const accessUntil = out.accessUntil ? out.accessUntil.toISOString() : null;
+    const active = mapped.kind === 'lifetime' || Boolean(out.accessUntil && out.accessUntil.getTime() > now());
+    return { active, plan: mapped.plan, kind: mapped.kind, ...(mapped.kind === 'pass' ? { accessUntil } : {}) };
+  }
+
+  // Refund/revoke of a pass or Lifetime: only that grant goes; a live
+  // subscription on either rail is untouched.
+  async function revokeOneTime(uid, mapped, tx, reason) {
+    if (!grants) throw new Error('One-time purchases are not configured');
+    if (mapped.kind === 'pass') await grants.revokePass(uid, passEntId(tx), reason);
+    else await grants.revokeLifetime(uid, reason);
+    await purchaseRef(uid, tx).set({
+      productId: tx.productId, kind: mapped.kind, transactionId: String(tx.transactionId),
+      status: 'revoked', revokedReason: reason, revokedAt: new Date(now()).toISOString(),
+    }, { merge: true });
   }
 
   async function callerUid(req) {
@@ -212,6 +299,11 @@ function createAppleIapRouter({
           'This subscription was bought from a different Pocket Coach account. Sign in to that account to use it.');
       }
 
+      if (mapped.kind === 'pass' || mapped.kind === 'lifetime') {
+        if (tx.revocationDate) return sendSuccess(res, 200, { active: false, plan: snap.get('userPlan') || 'free', kind: mapped.kind });
+        return sendSuccess(res, 200, await grantOneTime(uid, mapped, tx));
+      }
+
       if (!isTransactionActive(tx, now())) {
         return sendSuccess(res, 200, { active: false, plan: snap.get('userPlan') || 'free' });
       }
@@ -220,9 +312,10 @@ function createAppleIapRouter({
         uid, plan: mapped.plan, status: 'active', billingCycle: mapped.billingCycle,
         periodEnd: isoOrNull(tx.expiresDate),
         source: 'apple', sourceCustomerId: String(tx.originalTransactionId || ''),
-        extraFields: { appleEnvironment: tx.environment || null },
+        extraFields: { appleEnvironment: tx.environment || null, appleProduct: mapped.product || null },
       });
       await redeemOffer(uid, mapped, tx);
+      await countCapped(mapped, tx);
       return sendSuccess(res, 200, { active: true, plan: mapped.plan });
     } catch (err) {
       log.error('[Apple IAP] verify failed:', err.message);
@@ -274,6 +367,21 @@ function createAppleIapRouter({
       return 'no_account';
     }
     const environment = tx.environment || notification.data?.environment || null;
+
+    // Passes and Lifetime: granted on ONE_TIME_CHARGE, taken back on
+    // REFUND/REVOKE. Nothing else about them changes access.
+    if (mapped.kind === 'pass' || mapped.kind === 'lifetime') {
+      if (action.kind === 'downgrade' && action.revoked) {
+        await revokeOneTime(uid, mapped, tx, type === 'REVOKE' ? 'revoked' : 'refunded');
+        return 'revoked';
+      }
+      if (action.kind === 'grant' && !tx.revocationDate) {
+        await grantOneTime(uid, mapped, { ...tx, environment });
+        return 'granted';
+      }
+      return 'ignored';
+    }
+
     const base = { uid, billingCycle: mapped.billingCycle, source: 'apple', sourceCustomerId: String(tx.originalTransactionId || '') };
 
     if (action.kind === 'record') {
@@ -293,9 +401,10 @@ function createAppleIapRouter({
       if (!isTransactionActive(tx, now())) return 'inactive';
       await applyEntitlement({
         ...base, plan: mapped.plan, status: 'active', periodEnd: isoOrNull(tx.expiresDate),
-        extraFields: { appleEnvironment: environment, appleRenewalPlan: null, appleRenewalBillingCycle: null },
+        extraFields: { appleEnvironment: environment, appleRenewalPlan: null, appleRenewalBillingCycle: null, appleProduct: mapped.product || null },
       });
       if (type === 'SUBSCRIBED') await redeemOffer(uid, mapped, tx);
+      await countCapped(mapped, tx);
       return 'granted';
     }
 
@@ -379,5 +488,5 @@ function createAppleIapRouter({
 
 module.exports = {
   createAppleIapRouter, createAppleVerifiers, verifyWithAny, entitlementFromNotification,
-  actionForNotification, isTransactionActive, PRODUCT_PLAN_MAP,
+  actionForNotification, isTransactionActive, PRODUCT_PLAN_MAP, catalogFor,
 };

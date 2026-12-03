@@ -54,7 +54,7 @@ The server never crashes on missing values: it logs one `[Apple IAP]` line sayin
 
 ### App Store Connect
 1. Business: sign the **Paid Apps Agreement**, add bank and tax details, enrol in the **Small Business Program**, and set the **DSA trader** status.
-2. Subscriptions: create one group, "Pocket Coach", containing `com.pocketcoach.app.pro.monthly`, `.pro.annual`, `.coach.monthly` and `.coach.annual`. Rank Coach above Pro.
+2. Subscriptions: create one group, "Pocket Coach", containing `com.pocketcoach.app.pro.monthly`, `.pro.annual`, `.coach.monthly`, `.coach.annual` and `.coach.founding.monthly` (Founding Coach, at the same level as Coach monthly). Rank Coach above Pro.
 3. App Information → **App Store Server Notifications**: set Version 2, with both Production and Sandbox pointing at:
    `https://us-central1-pocketcoach-280c4.cloudfunctions.net/api/api/iap/apple/notifications`
 4. Set `APPLE_APP_ID` in `.env` and deploy.
@@ -134,6 +134,19 @@ After a Meet or Prep Pass: Pro annual for €59 the first year (then €79), fro
 - **Reminders:** the daily `paymentsDaily` function pushes once 3 days before and once 2 days after the pass ends. It also logs the top 5 coaches by AI credits this month.
 - Missing coupon or StoreKit product → the app quietly shows the normal Pro annual.
 
-## 4. Not handled
+## 4. Passes, Lifetime and Founding Coach on both rails (STORE-6)
+| Product id | Apple type | Grants |
+|---|---|---|
+| `com.pocketcoach.app.pass.meet` | Non-Renewing Subscription | Pro for 8 weeks |
+| `com.pocketcoach.app.pass.prep` | Non-Renewing Subscription | Pro for 16 weeks |
+| `com.pocketcoach.app.lifetime` | Non-Consumable | Pro forever (cap 100) |
+| `com.pocketcoach.app.coach.founding.monthly` | Auto-Renewable, in the "Pocket Coach" group | Coach (cap 50) |
+
+- **One grant module for both rails** (`src/grants.js`). A pass starts at `max(now, end of the user's latest pass)`, so passes stack across Stripe and Apple. Apple passes are `users/{uid}/entitlements/pass_apple_<transactionId>`; Stripe passes are `pass_<checkoutSessionId>`. Granting the same purchase again (restore, retry, `ONE_TIME_CHARGE` after `verify`) adds no time. A late restore of an old pass starts at its purchase date. Every Apple one-time purchase is also recorded at `users/{uid}/purchases/{transactionId}`.
+- **Refunds:** `REFUND`/`REVOKE` on a pass revokes only that pass and lays the remaining passes out again in purchase order. On Lifetime it revokes `founder_lifetime`. A live subscription on either rail is never touched.
+- **Caps:** `offerCounters/{offerId}` (`lifetime`, `founding-coach`) `{ count, cap, soldOut }`, shared by both rails. A purchase is counted once, by Apple `originalTransactionId` or Stripe session/subscription id (`offerCounters/{offerId}/claims/{key}`), in a transaction. Past the cap the purchase is still granted, the offer stays sold out and a warning is logged. A refund doesn't give the slot back. The web's sold-out check also counts live holders on the user docs, as before.
+- `GET /api/payments/config` → `apple.products`: `{ meetPass, prepPass, lifetime, foundingCoach }`, each with `productId` and (capped ones) the shared `soldOut`. `GET /api/user/plan` adds `subscription.founding` and `founderLifetime`.
+- Lifetime + Coach: when the Coach subscription ends, the effective plan falls back to Pro (Lifetime).
+
+## 5. Not handled
 - Cancelling an Apple subscription from our side isn't possible, because Apple is the merchant of record. `DELETE /account` only cancels Stripe.
-- Passes, Lifetime and Founding Coach are web-only (Stripe) in v1. iOS sells the four subscriptions only.

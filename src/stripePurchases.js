@@ -9,23 +9,11 @@
 'use strict';
 
 const { PRODUCTS } = require('./config/stripe');
-const { toDate } = require('./entitlements');
+const { createGrants, passWindow } = require('./grants');
 
-const DAY_MS = 86400000;
 const LIVE_SUB_STATUSES = new Set(['active', 'trialing', 'past_due']);
-const PASS_SOURCES = new Set(['prep_pass', 'meet_pass']);
 
-// A new pass starts now, or when the user's latest pass ends, so buying a
-// second pass extends access instead of overlapping it.
-function passWindow(entitlements, weeks, now = new Date()) {
-  let start = now;
-  for (const e of entitlements || []) {
-    if (!PASS_SOURCES.has(e.source) || e.status !== 'active') continue;
-    const end = toDate(e.expiresAt);
-    if (end && end > start) start = end;
-  }
-  return { startsAt: start, expiresAt: new Date(start.getTime() + weeks * 7 * DAY_MS) };
-}
+// Pass windows, lifetime and caps live in src/grants.js, shared with Apple.
 
 // Stripe Checkout Session parameters for one product.
 // coupon + offer: a server-checked discount (the off-season offer puts
@@ -75,11 +63,12 @@ function checkoutSessionParams({
   return params;
 }
 
-function createStripePurchases({ db, clock = () => new Date(), log = console }) {
+function createStripePurchases({ db, clock = () => new Date(), log = console, grants = null }) {
   const users = () => db.collection('users');
-  const ents = uid => users().doc(uid).collection('entitlements');
+  const g = grants || createGrants({ db, clock, log });
 
-  // Live holders of a capped product.
+  // Live holders of a capped product, counted from the user docs. Kept as the
+  // fallback for offers sold before offerCounters existed.
   async function countHolders(productKey) {
     if (productKey === 'founding-coach') {
       const snap = await users().where('stripeProduct', '==', 'founding-coach').get();
@@ -92,36 +81,43 @@ function createStripePurchases({ db, clock = () => new Date(), log = console }) 
     return 0;
   }
 
+  // Sold out on either count: the shared counter (both rails) or the live
+  // holders on the user docs.
   async function isSoldOut(productKey) {
     const cap = PRODUCTS[productKey] && PRODUCTS[productKey].cap;
     if (!cap) return false;
+    try {
+      if (await g.counterSoldOut(productKey)) return true;
+    } catch (err) {
+      log.warn(`[Stripe] offer counter for ${productKey} unreadable:`, err.message);
+    }
     return (await countHolders(productKey)) >= cap;
+  }
+
+  // Counts a capped purchase on the shared counter. Never fails the grant.
+  async function claimSlot(productKey, purchaseKey) {
+    try {
+      return await g.claimSlot(productKey, purchaseKey);
+    } catch (err) {
+      log.warn(`[Stripe] could not count ${productKey} purchase ${purchaseKey}:`, err.message);
+      return null;
+    }
   }
 
   // Grants a paid one-off product. Idempotent per checkout session.
   async function grantOneOff({ uid, productKey, sessionId }) {
     const product = PRODUCTS[productKey];
     if (!product || product.mode !== 'payment') throw new Error(`Not a one-off product: ${productKey}`);
-    const now = clock();
     if (product.source === 'founder_lifetime') {
-      await ents(uid).doc('founder_lifetime').set({
-        plan: product.plan, source: 'founder_lifetime', startsAt: now, expiresAt: null,
-        status: 'active', ref: String(sessionId || ''), createdAt: now,
-      }, { merge: true });
-      await users().doc(uid).set({ founderLifetime: true }, { merge: true });
-      return { granted: 'founder_lifetime' };
+      const out = await g.grantLifetime(uid, { rail: 'stripe', ref: sessionId });
+      await claimSlot('lifetime', `stripe_${sessionId}`);
+      return out;
     }
-    const id = `pass_${sessionId}`;
-    const existing = await ents(uid).doc(id).get();
-    if (existing.exists) return { granted: product.source, duplicate: true };
-    const all = (await ents(uid).get()).docs.map(d => ({ id: d.id, ...d.data() }));
-    const { startsAt, expiresAt } = passWindow(all, product.weeks, now);
-    await ents(uid).doc(id).set({
-      plan: product.plan, source: product.source, startsAt, expiresAt,
-      status: 'active', ref: String(sessionId || ''), createdAt: now,
+    const out = await g.grantPass(uid, {
+      source: product.source, weeks: product.weeks, id: `pass_${sessionId}`, rail: 'stripe', ref: sessionId,
     });
-    log.log(`[Stripe] ${product.source} for ${uid}: ${startsAt.toISOString()} → ${expiresAt.toISOString()}`);
-    return { granted: product.source, startsAt, expiresAt };
+    const { accessUntil, ...rest } = out;
+    return rest;
   }
 
   // Webhook idempotency: true the first time an event id is seen.
@@ -142,7 +138,7 @@ function createStripePurchases({ db, clock = () => new Date(), log = console }) 
       .catch(err => log.warn('[Stripe] could not release event', event.id, err.message));
   }
 
-  return { countHolders, isSoldOut, grantOneOff, claimEvent, releaseEvent };
+  return { countHolders, isSoldOut, claimSlot, grantOneOff, claimEvent, releaseEvent };
 }
 
 module.exports = { createStripePurchases, checkoutSessionParams, passWindow, LIVE_SUB_STATUSES };

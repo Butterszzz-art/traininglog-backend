@@ -14,7 +14,8 @@ const { DEFAULT_OBJECTIONABLE_TERMS } = require('./src/objectionableTerms');
 const { normalizeExercise, exerciseFilter, addDays } = require('./src/activitySyncExercise');
 const { HEALTH_METRICS_SCOPE, RECOVERY_TYPES, recoveryFilter, mergeRecoveryPoints, hasHealthMetricsScope } = require('./src/activitySyncRecovery');
 const { DAILY_VITALS, SCALE_SAMPLES, dailyFilter, sampleFilter, mergeDailyVitals, mergeWeighIns } = require('./src/activitySyncBody');
-const { createAppleIapRouter, createAppleVerifiers } = require('./src/routes/appleIap');
+const { createAppleIapRouter, createAppleVerifiers, PRODUCT_PLAN_MAP: APPLE_PRODUCTS } = require('./src/routes/appleIap');
+const { createGrants } = require('./src/grants');
 const { createPlanAccess, parseUsernames } = require('./src/planAccess');
 const { createAiMeter } = require('./src/aiMeter');
 const { createClientPro } = require('./src/clientPro');
@@ -287,7 +288,10 @@ if (stripeEnabled) {
   const Stripe = require('stripe');
   stripe = new Stripe(stripeConfig.secretKey);
 }
-const stripePurchases = createStripePurchases({ db });
+// Passes, Lifetime and the capped offers, shared by Stripe and Apple
+// (src/grants.js, STORE-6).
+const grants = createGrants({ db });
+const stripePurchases = createStripePurchases({ db, grants });
 // Off-season offer after a pass ends (src/offseason.js, PAY2-10 D).
 const offseason = createOffseason({ db });
 
@@ -393,6 +397,10 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
           if (session.subscription) {
             try { status = (await stripe.subscriptions.retrieve(session.subscription)).status || status; }
             catch (err) { console.warn('[Stripe webhook] could not read subscription status:', err.message); }
+          }
+          // Founding Coach: counted once on the counter shared with Apple.
+          if (product === 'founding-coach' && session.subscription) {
+            await stripePurchases.claimSlot('founding-coach', `stripe_${session.subscription}`);
           }
           await applyEntitlement({
             username, plan, status, billingCycle: billing || 'monthly',
@@ -634,8 +642,15 @@ async function getUserPlanInfo(username, opts = {}) {
       // The user's own store subscription, if one is running. The app shows
       // "Current plan" / "Switch plan" from it and never starts a second one.
       subscription: (u.subSource === 'stripe' || u.subSource === 'apple') && stripeBilling.isLiveStatus(u.subStatus)
-        ? { store: u.subSource, plan: u.userPlan || null, billing: u.billingCycle || null, status: u.subStatus }
+        ? {
+          store: u.subSource, plan: u.userPlan || null, billing: u.billingCycle || null, status: u.subStatus,
+          // Founding Coach (either store), for "Coach (Founding)" in Settings.
+          founding: (u.subSource === 'stripe' ? u.stripeProduct : u.appleProduct) === 'founding-coach',
+        }
         : null,
+      // Founder Lifetime holder (either store): the app warns before they
+      // start a Pro subscription they don't need.
+      founderLifetime: u.founderLifetime === true,
       ai: await aiUsageFor(uid, effective),
       coachPro, // { status: 'active' | 'paused' | 'revoked', coachUsername } or null
     };
@@ -957,6 +972,18 @@ async function offseasonCouponInfo() {
   return coupon;
 }
 
+// The App Store one-time products and Founding Coach (STORE-6), with the
+// same sold-out flags as the web.
+function appleProductsConfig(soldOut) {
+  const idOf = pred => Object.keys(APPLE_PRODUCTS).find(id => pred(APPLE_PRODUCTS[id])) || null;
+  return {
+    meetPass: { productId: idOf(p => p.source === 'meet_pass'), kind: 'pass', weeks: 8 },
+    prepPass: { productId: idOf(p => p.source === 'prep_pass'), kind: 'pass', weeks: 16 },
+    lifetime: { productId: idOf(p => p.kind === 'lifetime'), kind: 'lifetime', soldOut: !!soldOut.lifetime },
+    foundingCoach: { productId: idOf(p => p.offerId === 'founding-coach'), kind: 'subscription', soldOut: !!soldOut['founding-coach'] },
+  };
+}
+
 // Signs the caller in when a token is sent; carries on signed out when not
 // (or when it's invalid). For public routes with a per-account extra.
 function optionalAuth(req, res, next) {
@@ -968,7 +995,9 @@ function optionalAuth(req, res, next) {
 }
 
 app.get('/api/payments/config', optionalAuth, async (req, res) => {
-  const soldOut = stripeEnabled ? await soldOutFlags() : {};
+  const appleOn = appleIapConfig.enabled && appleVerifiers.length > 0;
+  // One sold-out flag per capped offer for BOTH rails (offerCounters).
+  const soldOut = stripeEnabled || appleOn ? await soldOutFlags() : {};
   const prices = stripeEnabled ? await stripePriceInfo() : {};
   const on = key => {
     const out = { available: stripeEnabled && Boolean(stripeConfig.prices[key]) };
@@ -1003,7 +1032,7 @@ app.get('/api/payments/config', optionalAuth, async (req, res) => {
       // Off-season coupon (€20 off Pro annual's first year), or null.
       coupons: { offseason: coupon },
     },
-    apple: { enabled: appleIapConfig.enabled && appleVerifiers.length > 0 },
+    apple: { enabled: appleOn, products: appleProductsConfig(soldOut) },
   });
 });
 
@@ -1041,6 +1070,7 @@ app.use('/api/iap/apple', createAppleIapRouter({
   resolveUid: resolveFirestoreUid, authenticate: authenticateToken, sendError, sendSuccess,
   bundleId: appleIapConfig.bundleId, environment: appleIapConfig.environment,
   markOfferRedeemed: ({ uid, offer, via, ref }) => (offer === 'offseason' ? offseason.markRedeemed(uid, { via, ref }) : null),
+  grants,
 }));
 
 // ── Account deletion ──────────────────────────────────────────────────────────
