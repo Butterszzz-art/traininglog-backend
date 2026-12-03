@@ -181,6 +181,16 @@ test('Meet Pass: 8 weeks of Pro, keyed by transactionId; the same transaction tw
   });
 });
 
+test('two different Meet Pass purchases → 16 weeks in total', async () => {
+  const s = setup();
+  await withServer(s.router, async call => {
+    await verify(call, otx(MEET));
+    const r = await verify(call, otx(MEET));
+    assert.equal(r.body.kind, 'pass');
+    assert.equal(r.body.accessUntil, new Date(NOW + 16 * WEEK).toISOString());
+  });
+});
+
 test('passes stack: start = max(now, current pass end), across both rails', async () => {
   const s = setup();
   // A Stripe Prep Pass already running (16 weeks from 2 weeks ago).

@@ -974,13 +974,13 @@ async function offseasonCouponInfo() {
 
 // The App Store one-time products and Founding Coach (STORE-6), with the
 // same sold-out flags as the web.
-function appleProductsConfig(soldOut) {
+function appleProductsConfig(available, soldOut) {
   const idOf = pred => Object.keys(APPLE_PRODUCTS).find(id => pred(APPLE_PRODUCTS[id])) || null;
   return {
-    meetPass: { productId: idOf(p => p.source === 'meet_pass'), kind: 'pass', weeks: 8 },
-    prepPass: { productId: idOf(p => p.source === 'prep_pass'), kind: 'pass', weeks: 16 },
-    lifetime: { productId: idOf(p => p.kind === 'lifetime'), kind: 'lifetime', soldOut: !!soldOut.lifetime },
-    foundingCoach: { productId: idOf(p => p.offerId === 'founding-coach'), kind: 'subscription', soldOut: !!soldOut['founding-coach'] },
+    meetPass: { available, productId: idOf(p => p.source === 'meet_pass'), kind: 'pass', weeks: 8 },
+    prepPass: { available, productId: idOf(p => p.source === 'prep_pass'), kind: 'pass', weeks: 16 },
+    lifetime: { available, productId: idOf(p => p.kind === 'lifetime'), kind: 'lifetime', soldOut: !!soldOut.lifetime },
+    foundingCoach: { available, productId: idOf(p => p.offerId === 'founding-coach'), kind: 'subscription', soldOut: !!soldOut['founding-coach'] },
   };
 }
 
@@ -1032,7 +1032,7 @@ app.get('/api/payments/config', optionalAuth, async (req, res) => {
       // Off-season coupon (€20 off Pro annual's first year), or null.
       coupons: { offseason: coupon },
     },
-    apple: { enabled: appleOn, products: appleProductsConfig(soldOut) },
+    apple: { enabled: appleOn, products: appleProductsConfig(appleOn, soldOut) },
   });
 });
 

@@ -305,7 +305,7 @@ function createAppleIapRouter({
       }
 
       if (!isTransactionActive(tx, now())) {
-        return sendSuccess(res, 200, { active: false, plan: snap.get('userPlan') || 'free' });
+        return sendSuccess(res, 200, { active: false, plan: snap.get('userPlan') || 'free', kind: 'subscription' });
       }
 
       await applyEntitlement({
@@ -316,7 +316,7 @@ function createAppleIapRouter({
       });
       await redeemOffer(uid, mapped, tx);
       await countCapped(mapped, tx);
-      return sendSuccess(res, 200, { active: true, plan: mapped.plan });
+      return sendSuccess(res, 200, { active: true, plan: mapped.plan, kind: 'subscription' });
     } catch (err) {
       log.error('[Apple IAP] verify failed:', err.message);
       return sendError(res, 500, 'iap.server_error', 'Could not apply the purchase.');
