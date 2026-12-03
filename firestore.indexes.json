@@ -98,6 +98,15 @@
       "collectionGroup": "dailyMissions",
       "fieldPath": "state",
       "indexes": []
+    },
+    {
+      "collectionGroup": "entitlements",
+      "fieldPath": "expiresAt",
+      "indexes": [
+        { "order": "ASCENDING", "queryScope": "COLLECTION" },
+        { "order": "DESCENDING", "queryScope": "COLLECTION" },
+        { "order": "ASCENDING", "queryScope": "COLLECTION_GROUP" }
+      ]
     }
   ]
 }

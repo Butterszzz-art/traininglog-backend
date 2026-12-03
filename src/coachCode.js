@@ -11,8 +11,9 @@
 //     { plan: 'pro', source: 'coach_code', ref: coachUid, coachUsername,
 //       status: 'active' | 'paused' | 'revoked', expiresAt: null, … }
 //
-// 'paused' means the coach's plan lapsed: Pro comes back by itself if the coach
-// resubscribes. 'revoked' means the link is gone: the athlete has to enter a
+// 'paused' means the coach's plan lapsed, or (PAY2-10) the coach has no Client
+// Pro seat for this athlete: Pro comes back by itself if the coach
+// resubscribes or gives them a seat. 'revoked' means the link is gone: the athlete has to enter a
 // code again. verify() keeps the status current; it runs on every plan read.
 const crypto = require('crypto');
 
@@ -41,12 +42,20 @@ function generateCode(randomInt = crypto.randomInt) {
 }
 
 // What a client's entitlement status should be.
-function wantedStatus({ linked, coachHasPlan }) {
+function wantedStatus({ linked, coachHasPlan, hasSeat = true }) {
   if (!linked) return 'revoked';
-  return coachHasPlan ? 'active' : 'paused';
+  return coachHasPlan && hasSeat ? 'active' : 'paused';
 }
 
-function createCoachCodes({ db, coachHasPlan, clock = () => new Date(), randomInt = crypto.randomInt, log = console }) {
+// Seat check (src/clientPro.js): only an explicit "no seat" on the coach's
+// roster doc pauses a code; an undecided seat is settled by the Client Pro
+// sync that runs before every plan read.
+async function defaultSeatHeld(db, coachUid, clientUid) {
+  const snap = await db.collection(`coaches/${coachUid}/clients`).doc(clientUid).get();
+  return !(snap.exists && snap.get('clientProSeat') === false);
+}
+
+function createCoachCodes({ db, coachHasPlan, seatHeld = (coachUid, clientUid) => defaultSeatHeld(db, coachUid, clientUid), clock = () => new Date(), randomInt = crypto.randomInt, log = console }) {
   const codeRef = code => db.collection('coachCodes').doc(code);
   const userRef = uid => db.collection('users').doc(uid);
   const entRef = uid => userRef(uid).collection('entitlements').doc(ENTITLEMENT_ID);
@@ -150,7 +159,9 @@ function createCoachCodes({ db, coachHasPlan, clock = () => new Date(), randomIn
     if (status !== 'revoked' && coachUid) {
       const link = await db.collection(`users/${clientUid}/coachInvites`).doc(coachUid).get();
       const linked = link.exists && link.get('status') === 'active';
-      status = wantedStatus({ linked, coachHasPlan: linked ? await coachActive(coachUid) : false });
+      const coachHasPlan = linked ? await coachActive(coachUid) : false;
+      const hasSeat = linked && coachHasPlan ? await seatHeld(coachUid, clientUid) : true;
+      status = wantedStatus({ linked, coachHasPlan, hasSeat });
       if (status !== ent.status) {
         await entRef(clientUid).set({ status, updatedAt: clock() }, { merge: true })
           .catch(err => log.warn(`[coachCode] status write for ${clientUid} failed:`, err.message));

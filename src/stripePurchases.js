@@ -28,13 +28,18 @@ function passWindow(entitlements, weeks, now = new Date()) {
 }
 
 // Stripe Checkout Session parameters for one product.
+// coupon + offer: a server-checked discount (the off-season offer puts
+// STRIPE_COUPON_OFFSEASON on Pro annual); `offer` is recorded in metadata so
+// the webhook can mark it redeemed.
 function checkoutSessionParams({
   cfg, productKey, priceId, username, uid, customerId = null, trialDays = 0, termsVersion = null, nowIso = new Date().toISOString(),
+  coupon = null, offer = null,
 }) {
   const product = PRODUCTS[productKey];
   const meta = {
     username, uid: uid || '', plan: product.plan, billing: product.billing || '',
     product: productKey, productType: product.mode === 'payment' ? 'one_off' : 'subscription',
+    ...(offer ? { offer } : {}),
   };
   const params = {
     mode: product.mode,
@@ -48,6 +53,7 @@ function checkoutSessionParams({
     automatic_tax: { enabled: cfg.automaticTax === true },
     metadata: meta,
   };
+  if (coupon) params.discounts = [{ coupon }];
   if (customerId) {
     params.customer = customerId;
     // Required by Stripe when collecting tax ids / address for a saved customer.

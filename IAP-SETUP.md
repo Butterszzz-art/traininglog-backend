@@ -78,7 +78,8 @@ Code: `src/config/stripe.js`, `src/stripePurchases.js`, and the routes in `serve
 | `STRIPE_PRICE_COACH_MONTHLY`, `STRIPE_PRICE_COACH_ANNUAL` | `.env` | |
 | `STRIPE_PRICE_FOUNDING_COACH_MONTHLY` | `.env` | Coach plan, sold out at 50 live subscriptions |
 | `STRIPE_PRICE_PREP_PASS` / `STRIPE_PRICE_MEET_PASS` | `.env` | One-off purchases: 16 / 8 weeks of Pro, extending any pass already held |
-| `STRIPE_PRICE_LIFETIME` | `.env` | One-off Founder Lifetime (Pro), sold out at 100 |
+| `STRIPE_PRICE_LIFETIME` | `.env` | One-off Founder Lifetime (Pro, with the Pro AI allowance), sold out at 100. The price itself lives in Stripe (€199 since PAY2-10); the app shows what Stripe returns. |
+| `STRIPE_COUPON_OFFSEASON` | `.env` | Coupon id: €20 off once, Pro annual only. The off-season offer after a pass (`src/offseason.js`). Unset → the offer is never shown. |
 | `STRIPE_AUTOMATIC_TAX` | `.env` | `true` once Stripe Tax is set up (default `false`) |
 | `PUBLIC_APP_URL` | `.env` | Default `https://pocketcoachcoms.org` |
 
@@ -88,10 +89,12 @@ Test mode and live mode have separate prices. Swap the price IDs together with t
 - `POST /api/stripe/create-checkout-session` (auth):
   - **Request body:**
     - `{ plan, billing }` for a subscription, or `{ product: 'founding-coach' | 'prep-pass' | 'meet-pass' | 'lifetime' }`.
+    - Optional `offer: 'offseason'` with Pro annual. The server checks eligibility itself and adds `discounts: [{ coupon: STRIPE_COUPON_OFFSEASON }]`; `offer: 'offseason'` goes in the metadata, and `checkout.session.completed` marks the offer redeemed (`users/{uid}.offseasonRedeemedAt`).
     - The EU withdrawal waiver is required.
   - **Errors:**
     - `409 { code: 'sold_out' }` when a capped product is full.
     - `400 { code: 'unavailable' }` when the product has no price.
+    - `409 { code: 'offer_not_eligible' }` when the off-season offer was asked for but the account isn't eligible (or the coupon isn't set); `400 { code: 'offer_invalid' }` for an unknown offer.
   - **Session settings:**
     - Billing address required.
     - Tax-ID collection on.
@@ -101,7 +104,7 @@ Test mode and live mode have separate prices. Swap the price IDs together with t
 - `POST /api/stripe/webhook`: the raw body is verified with `STRIPE_WEBHOOK_SECRET`.
   - Idempotent via `stripeEvents/{event.id}`. A failed event is released so Stripe's retry runs it again.
   - Handles `checkout.session.completed` (subscriptions and one-off purchases), `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `invoice.paid` and `invoice.payment_failed`.
-- `GET /api/payments/config` (public): what the app may sell, with each price's amount and currency read from Stripe (cached 10 min).
+- `GET /api/payments/config` (public; send the token for per-account offers): what the app may sell, with each price's amount and currency read from Stripe (cached 10 min). Signed in, it adds `offers.offseason: { eligible, endsAt }` and is not cached. `stripe.coupons.offseason` is `{ amountOff, percentOff, currency }` or null. `GET /api/user/plan` sends the same `offers`.
   ```json
   { "stripe": { "enabled": true, "mode": "test",
                 "products": { "pro": { "monthly": { "available": true, "price": { "amount": 999, "currency": "eur", "interval": "month" } }, "annual": { … } },
@@ -124,6 +127,13 @@ Test mode and live mode have separate prices. Swap the price IDs together with t
 5. Add `PAYMENT_SECRETS=STRIPE_SECRET_KEY,STRIPE_WEBHOOK_SECRET` (plus `APPLE_IAP_PRIVATE_KEY` if set) to `.env`, then deploy.
 6. Local test: run `stripe listen --forward-to localhost:PORT/api/stripe/webhook`, then `stripe trigger checkout.session.completed`.
 
-## 3. Not handled
+## 3. Off-season offer (PAY2-10)
+After a Meet or Prep Pass: Pro annual for €59 the first year (then €79), from 7 days before to 7 days after the pass ends, once per account, for users with no live Pro/Coach subscription and no Lifetime (`src/offseason.js`).
+- **Stripe:** Pro annual + the `OFFSEASON` coupon (€20 off once).
+- **Apple:** `com.pocketcoach.app.pro.annual.offseason`, in the same group at the same level as Pro annual, standard price €79 with an introductory offer: Pay Up Front, 1 year, €59. A separate product because pass holders never had a subscription in the group (so promotional and win-back offers don't reach them), and Pro annual's one introductory offer is its free trial. The app offers it only when Apple's intro offer will apply. `verify` and `SUBSCRIBED` mark the offer redeemed.
+- **Reminders:** the daily `paymentsDaily` function pushes once 3 days before and once 2 days after the pass ends. It also logs the top 5 coaches by AI credits this month.
+- Missing coupon or StoreKit product → the app quietly shows the normal Pro annual.
+
+## 4. Not handled
 - Cancelling an Apple subscription from our side isn't possible, because Apple is the merchant of record. `DELETE /account` only cancels Stripe.
 - Passes, Lifetime and Founding Coach are web-only (Stripe) in v1. iOS sells the four subscriptions only.

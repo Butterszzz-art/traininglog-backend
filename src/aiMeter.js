@@ -22,6 +22,30 @@ function resetsAt(now) {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
 }
 
+// Tiers whose allowance covers a coach's own AI (PAY2-10 B).
+const COACH_TIERS = new Set(['coach', 'coachBusiness']);
+
+// "1 Jan" (UTC, the day the allowance resets).
+function formatResetDay(date) {
+  try {
+    return date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+// The 403 body for a used-up allowance. Coaches get their own wording; every
+// non-AI coach function keeps working, only AI actions see this.
+function quotaExceededBody(tier, at) {
+  const coach = COACH_TIERS.has(tier);
+  const message = coach
+    ? `Monthly AI allowance reached. Resets on ${formatResetDay(at)}. Unlimited AI comes with Coach Business.`
+    : 'Monthly AI limit reached.';
+  const error = { code: 'ai.quota_exceeded', message, resetsAt: at.toISOString() };
+  if (coach) error.tier = tier; // the apps show `message` as is for coaches
+  return { success: false, error };
+}
+
 // Which limits tier applies. PAY2-9 adds 'coach_client' via `source`.
 function tierFor(plan, source, limits = DEFAULT_LIMITS) {
   if (source && limits[source]) return source;
@@ -71,6 +95,9 @@ function createAiMeter({
       tx.set(ref, {
         total: (usage.total || 0) + (feature.kind === 'credit' ? 1 : 0),
         byFeature,
+        // For the daily top-coach AI spend log (topSpenders).
+        tier,
+        month: monthKey(now),
         updatedAt: now,
       });
       return verdict;
@@ -99,9 +126,11 @@ function createAiMeter({
     const t = limits[tierFor(plan, source, limits)] || limits.free;
     const snap = userKey ? await docFor(userKey, now).get() : null;
     const u = snap && snap.exists ? snap.data() : {};
+    const unlimited = !Number.isFinite(t.monthly);
     return {
       used: u.total || 0,
-      limit: t.monthly,
+      limit: unlimited ? null : t.monthly, // null = unlimited (Coach Business)
+      ...(unlimited ? { unlimited: true } : {}),
       resetsAt: resetsAt(now).toISOString(),
       byFeature: u.byFeature || {},
     };
@@ -143,16 +172,12 @@ function createAiMeter({
       }
       if (!verdict.ok) {
         if (verdict.code === 'ai.quota_exceeded') {
-          const at = resetsAt(now).toISOString();
-          return res.status(403).json({
-            success: false,
-            error: { code: 'ai.quota_exceeded', message: 'Monthly AI limit reached.', resetsAt: at },
-          });
+          return res.status(403).json(quotaExceededBody(tier, resetsAt(now)));
         }
         return sendError(res, 403, 'plan.upgrade_required', 'This AI feature is part of Pocket Coach Pro. Upgrade to use it.');
       }
 
-      if (f.kind === 'credit') res.set('X-AI-Remaining', String(verdict.remaining));
+      if (f.kind === 'credit' && Number.isFinite(verdict.remaining)) res.set('X-AI-Remaining', String(verdict.remaining));
 
       // Give the use back if the AI part didn't happen.
       let refunded = false;
@@ -171,7 +196,25 @@ function createAiMeter({
     };
   }
 
-  return { meterAi, getUsage, consume, refund };
+  // Top n coaches by AI credits used this month, for the daily server-log
+  // summary. Only reads coach-tier usage docs of the current month.
+  async function topSpenders(n = 5, now = clock()) {
+    const snap = await db.collection('aiUsage')
+      .where('month', '==', monthKey(now))
+      .where('tier', 'in', [...COACH_TIERS])
+      .get();
+    return snap.docs
+      .map(d => {
+        const u = d.data() || {};
+        return { userKey: d.id.replace(/_\d{4}-\d{2}$/, ''), tier: u.tier, credits: u.total || 0, byFeature: u.byFeature || {} };
+      })
+      .sort((a, b) => b.credits - a.credits)
+      .slice(0, n);
+  }
+
+  return { meterAi, getUsage, consume, refund, topSpenders };
 }
 
-module.exports = { createAiMeter, decide, tierFor, monthKey, resetsAt };
+module.exports = {
+  createAiMeter, decide, tierFor, monthKey, resetsAt, quotaExceededBody, formatResetDay, COACH_TIERS,
+};

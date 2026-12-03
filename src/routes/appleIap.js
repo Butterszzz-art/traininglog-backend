@@ -24,11 +24,15 @@
 const express = require('express');
 const crypto = require('crypto');
 
+// The off-season product (PAY2-10 D) is Pro annual at the same level in the
+// same group; its introductory offer (pay up front, 1 year) is the
+// first-year price. Buying it marks the off-season offer redeemed.
 const PRODUCT_PLAN_MAP = {
-  'com.pocketcoach.app.pro.monthly':   { plan: 'pro',   billingCycle: 'monthly' },
-  'com.pocketcoach.app.pro.annual':    { plan: 'pro',   billingCycle: 'annual'  },
-  'com.pocketcoach.app.coach.monthly': { plan: 'coach', billingCycle: 'monthly' },
-  'com.pocketcoach.app.coach.annual':  { plan: 'coach', billingCycle: 'annual'  },
+  'com.pocketcoach.app.pro.monthly':   { plan: 'pro',   billingCycle: 'monthly', kind: 'subscription' },
+  'com.pocketcoach.app.pro.annual':    { plan: 'pro',   billingCycle: 'annual',  kind: 'subscription' },
+  'com.pocketcoach.app.pro.annual.offseason': { plan: 'pro', billingCycle: 'annual', kind: 'subscription', offer: 'offseason' },
+  'com.pocketcoach.app.coach.monthly': { plan: 'coach', billingCycle: 'monthly', kind: 'subscription' },
+  'com.pocketcoach.app.coach.annual':  { plan: 'coach', billingCycle: 'annual',  kind: 'subscription' },
 };
 
 // Builds one SignedDataVerifier per environment we accept, production first.
@@ -108,11 +112,22 @@ function createAppleIapRouter({
   db, enabled, verifiers, applyEntitlement, resolveUid, authenticate, sendError, sendSuccess,
   bundleId = null, environment = 'production',
   productPlanMap = PRODUCT_PLAN_MAP, now = () => Date.now(), randomUUID = () => crypto.randomUUID(),
-  log = console,
+  markOfferRedeemed = async () => {}, log = console,
 }) {
   const router = express.Router();
   const users = () => db.collection('users');
   const ready = () => enabled && verifiers.length > 0;
+
+  // An offer product (off-season) was bought: record it. Never fails the
+  // purchase itself.
+  async function redeemOffer(uid, mapped, tx) {
+    if (!mapped.offer) return;
+    try {
+      await markOfferRedeemed({ uid, offer: mapped.offer, via: 'apple', ref: String(tx.originalTransactionId || '') });
+    } catch (err) {
+      log.warn('[Apple IAP] could not mark offer redeemed:', err.message);
+    }
+  }
 
   async function callerUid(req) {
     return req.user?.uid || (await resolveUid(req.user?.username)) || null;
@@ -207,6 +222,7 @@ function createAppleIapRouter({
         source: 'apple', sourceCustomerId: String(tx.originalTransactionId || ''),
         extraFields: { appleEnvironment: tx.environment || null },
       });
+      await redeemOffer(uid, mapped, tx);
       return sendSuccess(res, 200, { active: true, plan: mapped.plan });
     } catch (err) {
       log.error('[Apple IAP] verify failed:', err.message);
@@ -279,6 +295,7 @@ function createAppleIapRouter({
         ...base, plan: mapped.plan, status: 'active', periodEnd: isoOrNull(tx.expiresDate),
         extraFields: { appleEnvironment: environment, appleRenewalPlan: null, appleRenewalBillingCycle: null },
       });
+      if (type === 'SUBSCRIBED') await redeemOffer(uid, mapped, tx);
       return 'granted';
     }
 

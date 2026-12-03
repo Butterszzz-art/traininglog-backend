@@ -254,7 +254,7 @@ test('status: no secrets', async () => {
     assert.deepEqual(r.body, {
       success: true, enabled: true, environment: 'production', bundleId: BUNDLE,
       productIds: ['com.pocketcoach.app.pro.monthly', 'com.pocketcoach.app.pro.annual',
-        'com.pocketcoach.app.coach.monthly', 'com.pocketcoach.app.coach.annual'],
+        'com.pocketcoach.app.pro.annual.offseason', 'com.pocketcoach.app.coach.monthly', 'com.pocketcoach.app.coach.annual'],
     });
   });
 });

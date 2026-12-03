@@ -18,6 +18,8 @@ const { createAppleIapRouter, createAppleVerifiers } = require('./src/routes/app
 const { createPlanAccess, parseUsernames } = require('./src/planAccess');
 const { createAiMeter } = require('./src/aiMeter');
 const { createClientPro } = require('./src/clientPro');
+const { seatLimitFor } = require('./src/config/clientProSeats');
+const { createOffseason, checkoutOffer } = require('./src/offseason');
 const AI_LIMITS = require('./src/config/aiLimits');
 const { createEntitlements, pickEffective, legacyEntitlement, toDate, SUBSCRIPTION_SOURCES } = require('./src/entitlements');
 const stripeBilling = require('./src/stripeBilling');
@@ -286,6 +288,8 @@ if (stripeEnabled) {
   stripe = new Stripe(stripeConfig.secretKey);
 }
 const stripePurchases = createStripePurchases({ db });
+// Off-season offer after a pass ends (src/offseason.js, PAY2-10 D).
+const offseason = createOffseason({ db });
 
 // ── CORS ──────────────────────────────────────────────────────────────────────
 const defaultOrigins = 'https://pocketcoachcoms.org,https://coaching.pocketcoachcoms.org,http://localhost:5173';
@@ -376,6 +380,11 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
             console.warn(`[Stripe webhook] one-off session ${session.id} has no account/product.`);
           }
           break;
+        }
+        // Off-season offer (src/offseason.js): once per account.
+        if (session.metadata?.offer === 'offseason') {
+          const uid = session.metadata.uid || (username ? await resolveFirestoreUid(username) : null);
+          if (uid) await offseason.markRedeemed(uid, { via: 'stripe', ref: session.id });
         }
         if (username && plan) {
           // The subscription may still be in its trial; the
@@ -684,12 +693,19 @@ const aiMeter = createAiMeter({
 // Client Pro (src/clientPro.js): clients of a coach on the Coach plan get Pro
 // included while there is real coaching. Synced on plan reads and on every
 // coach/client event below; failures never block the event itself.
+// Seats (PAY2-10 A): 10 on Coach (CLIENT_PRO_SEATS_COACH), unlimited on
+// Coach Business. No Business plan is sold yet; admin accounts count as
+// Business so their test rosters keep working.
 const clientProService = createClientPro({
   db,
   coachHasCoachPlan: async coachUid => {
     const username = await usernameForUid(coachUid);
     if (!username) return false;
     return planAccess.isAdmin(username) || await hasCoachAccess(username, { verifyCoachCode: false });
+  },
+  seatLimit: async coachUid => {
+    const username = await usernameForUid(coachUid);
+    return seatLimitFor(username && planAccess.isAdmin(username) ? 'coachBusiness' : 'coach');
   },
 });
 function syncClientPro(clientUid, where) {
@@ -708,15 +724,34 @@ async function aiUsageFor(uid, effective) {
   }
 }
 
+// Off-season offer for one account: { eligible, endsAt }. Only offered when
+// at least one rail can sell it (the Stripe coupon is set, or Apple IAP is on
+// — the app falls back to normal Pro annual if the StoreKit product is
+// missing). Never throws.
+async function offseasonOfferFor(uid) {
+  const off = { eligible: false, endsAt: null };
+  const sellable = (stripeEnabled && stripeConfig.coupons.offseason && stripeConfig.prices['pro-annual'])
+    || (appleIapConfig.enabled && appleVerifiers.length > 0);
+  if (!uid || !firebaseEnabled || !sellable) return off;
+  try {
+    const e = await offseason.eligibility(uid);
+    return { eligible: e.eligible, endsAt: e.endsAt, passEnd: e.passEnd };
+  } catch (err) {
+    console.error('[offseason] eligibility failed:', err.message);
+    return off;
+  }
+}
+
 app.get('/api/user/plan', authenticateToken, async (req, res) => {
   try {
     // Bring Client Pro up to date first, so the plan below includes it.
     const uid = firebaseEnabled && req.user?.username ? await resolveFirestoreUid(req.user.username) : null;
     const clientPro = uid ? await syncClientPro(uid, 'plan read') : null;
     const info = await getUserPlanInfo(req.user?.username);
+    const offers = uid ? { offseason: await offseasonOfferFor(uid) } : { offseason: { eligible: false, endsAt: null } };
     // `admin` lets the app unlock paid features for admins without
     // pretending they hold a subscription.
-    return res.json({ ...info, clientPro, admin: planAccess.isAdmin(req.user?.username) });
+    return res.json({ ...info, clientPro, offers, admin: planAccess.isAdmin(req.user?.username) });
   } catch (err) {
     console.error('[GET /api/user/plan]', err.message);
     // Not a 200 "free": the app would overwrite a paying user's cached plan.
@@ -729,7 +764,7 @@ app.post('/api/stripe/create-checkout-session', authenticateToken, async (req, r
   // Always the caller's own account — a body `username` is ignored, so a
   // subscription (and its referral-credit trial) can't be pointed at someone else.
   const username = req.user?.username;
-  const { plan, billing, withdrawalWaiver, product } = req.body || {};
+  const { plan, billing, withdrawalWaiver, product, offer } = req.body || {};
   if (!username || (!plan && !product)) return res.status(400).json({ error: 'username and plan required' });
   // EU/UK consumers have a 14-day right of withdrawal. The checkout sheet asks
   // them to request that the paid service start within it (terms.html#refunds);
@@ -745,6 +780,14 @@ app.post('/api/stripe/create-checkout-session', authenticateToken, async (req, r
   const productDef = STRIPE_PRODUCTS[productKey];
   const priceId = stripeConfig.prices[productKey];
   if (!priceId) return res.status(400).json({ error: 'This product isn’t available right now.', code: 'unavailable' });
+  const offerRefused = code => (code === 'offer_invalid'
+    ? res.status(400).json({ error: 'Unknown offer.', code })
+    : res.status(409).json({ error: 'This offer isn’t available. Please choose a plan again.', code }));
+  // Cheap checks first (wrong product, no coupon); eligibility below.
+  {
+    const pre = checkoutOffer({ offer, productKey, couponId: stripeConfig.coupons.offseason, eligible: true });
+    if (pre.error) return offerRefused(pre.error);
+  }
 
   try {
     const uid = await resolveFirestoreUid(username);
@@ -760,6 +803,16 @@ app.post('/api/stripe/create-checkout-session', authenticateToken, async (req, r
       userDoc = { stripeCustomerId: user?.fields?.StripeCustomerId || null };
     }
     const stripeCustomerId = userDoc.stripeCustomerId || null;
+
+    // Off-season offer: eligibility is checked again here, never taken from
+    // the app (src/offseason.js).
+    let offerCoupon = null;
+    if (offer) {
+      const e = uid ? await offseason.eligibility(uid) : { eligible: false };
+      const verdict = checkoutOffer({ offer, productKey, couponId: stripeConfig.coupons.offseason, eligible: e.eligible });
+      if (verdict.error) return offerRefused(verdict.error);
+      offerCoupon = verdict.coupon;
+    }
 
     // Founding Coach (50) and Lifetime (100) are capped.
     if (productDef.cap && await stripePurchases.isSoldOut(productKey)) {
@@ -816,6 +869,7 @@ app.post('/api/stripe/create-checkout-session', authenticateToken, async (req, r
     const sessionParams = checkoutSessionParams({
       cfg: stripeConfig, productKey, priceId, username, uid, customerId: stripeCustomerId,
       trialDays, termsVersion: TERMS_VERSION,
+      ...(offerCoupon ? { coupon: offerCoupon, offer: 'offseason' } : {}),
     });
     const session = await stripe.checkout.sessions.create(sessionParams);
     return res.json({ url: session.url });
@@ -886,7 +940,34 @@ async function stripePriceInfo() {
   paymentsPriceCache = { at: Date.now(), prices };
   return prices;
 }
-app.get('/api/payments/config', async (_req, res) => {
+// The off-season coupon's amount, so the app can show the first-year price
+// (Pro annual minus the coupon) without hardcoding it. Cached 10 minutes.
+let offseasonCouponCache = { at: 0, coupon: null };
+async function offseasonCouponInfo() {
+  if (!stripeEnabled || !stripeConfig.coupons.offseason) return null;
+  if (Date.now() - offseasonCouponCache.at < 600000) return offseasonCouponCache.coupon;
+  let coupon = null;
+  try {
+    const c = await stripe.coupons.retrieve(stripeConfig.coupons.offseason);
+    if (c && c.valid !== false) coupon = { amountOff: c.amount_off || null, percentOff: c.percent_off || null, currency: c.currency || null };
+  } catch (err) {
+    console.error('[payments/config] off-season coupon lookup failed:', err.message);
+  }
+  offseasonCouponCache = { at: Date.now(), coupon };
+  return coupon;
+}
+
+// Signs the caller in when a token is sent; carries on signed out when not
+// (or when it's invalid). For public routes with a per-account extra.
+function optionalAuth(req, res, next) {
+  if (!req.headers.authorization) return next();
+  let done = false;
+  const go = () => { if (!done) { done = true; next(); } };
+  const quiet = { status() { return quiet; }, json() { delete req.user; go(); return quiet; }, set() { return quiet; }, send() { delete req.user; go(); return quiet; } };
+  authenticateToken(req, quiet, go);
+}
+
+app.get('/api/payments/config', optionalAuth, async (req, res) => {
   const soldOut = stripeEnabled ? await soldOutFlags() : {};
   const prices = stripeEnabled ? await stripePriceInfo() : {};
   const on = key => {
@@ -894,8 +975,20 @@ app.get('/api/payments/config', async (_req, res) => {
     if (out.available && prices[key]) out.price = prices[key];
     return out;
   };
-  res.set('Cache-Control', 'public, max-age=60');
+  // Signed in: the caller's own offers (PAY2-10 D), so not publicly cacheable.
+  let offers;
+  if (req.user && req.user.username) {
+    const uid = req.user.uid || await resolveFirestoreUid(req.user.username).catch(() => null);
+    const off = await offseasonOfferFor(uid);
+    offers = { offseason: { eligible: off.eligible, endsAt: off.endsAt } };
+    res.set('Cache-Control', 'private, no-store');
+  } else {
+    offers = { offseason: { eligible: false, endsAt: null } };
+    res.set('Cache-Control', 'public, max-age=60');
+  }
+  const coupon = stripeEnabled ? await offseasonCouponInfo() : null;
   res.json({
+    offers,
     stripe: {
       enabled: stripeEnabled,
       mode: stripeConfig.mode,
@@ -907,6 +1000,8 @@ app.get('/api/payments/config', async (_req, res) => {
         meetPass: on('meet-pass'),
         lifetime: { ...on('lifetime'), soldOut: !!soldOut.lifetime },
       },
+      // Off-season coupon (€20 off Pro annual's first year), or null.
+      coupons: { offseason: coupon },
     },
     apple: { enabled: appleIapConfig.enabled && appleVerifiers.length > 0 },
   });
@@ -945,6 +1040,7 @@ app.use('/api/iap/apple', createAppleIapRouter({
   db, enabled: appleIapConfig.enabled, verifiers: appleVerifiers, applyEntitlement,
   resolveUid: resolveFirestoreUid, authenticate: authenticateToken, sendError, sendSuccess,
   bundleId: appleIapConfig.bundleId, environment: appleIapConfig.environment,
+  markOfferRedeemed: ({ uid, offer, via, ref }) => (offer === 'offseason' ? offseason.markRedeemed(uid, { via, ref }) : null),
 }));
 
 // ── Account deletion ──────────────────────────────────────────────────────────
@@ -3621,7 +3717,13 @@ app.get('/api/coach/clients', authenticateToken, requireCoachPlan, async (req, r
       const snap = await db.collection(`coaches/${uid}/clients`).orderBy('athleteDisplayName').get();
       const now = new Date();
       const clients = snap.docs.map(d => coachClientSummary(d.id, d.data() || {}, now));
-      return sendSuccess(res, 200, { clients });
+      // Client Pro seats (PAY2-10 A) and the coach's own AI allowance
+      // (PAY2-10 B), for the seat meter and the 80% notice. Never block the roster.
+      const [clientProSeats, ai] = await Promise.all([
+        clientProService.seats(uid).catch(err => { console.error('[roster] seat count failed:', err.message); return null; }),
+        getUserPlanInfo(coachId).then(i => i.ai || null).catch(() => null),
+      ]);
+      return sendSuccess(res, 200, { clients, clientProSeats, ai });
     }
 
     if (!airtableEnabled) return res.json({ success: true, clients: [] });
@@ -4360,6 +4462,47 @@ app.delete('/api/coach/clients/:clientUid', authenticateToken, requireCoachPlan,
   } catch (err) {
     console.error('DELETE /api/coach/clients/:clientUid failed:', err);
     return sendError(res, 500, 'coach.server_error', String(err));
+  }
+});
+
+// POST /api/coach/clients/:clientUid/client-pro { enabled } — the coach gives
+// or takes back a Client Pro seat (src/clientPro.js setSeat). With every seat
+// in use the answer is { granted: false, reason: 'seat_limit', seats } and
+// the client stays linked with Client access.
+app.post('/api/coach/clients/:clientUid/client-pro', authenticateToken, requireCoachPlan, async (req, res) => {
+  if (!firebaseEnabled) return sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.');
+  try {
+    const clientUid = String(req.params.clientUid || '').trim();
+    if (!clientUid || clientUid.includes('/')) return sendError(res, 422, 'coach.missing_client_id', 'clientUid is required.');
+    if (typeof req.body?.enabled !== 'boolean') return sendError(res, 422, 'coach.invalid_body', 'enabled must be true or false.');
+    const coachUid = await resolveCallerUid(req.user);
+    if (!coachUid) return sendError(res, 409, 'coach.not_migrated', 'Your account needs to complete migration first. Contact support.');
+    const result = await clientProService.setSeat(coachUid, clientUid, req.body.enabled);
+    if (result.reason === 'not_linked') return sendError(res, 404, 'coach.not_linked', 'This client is not linked to your roster.');
+    const link = await db.collection(`coaches/${coachUid}/clients`).doc(clientUid).get();
+    return sendSuccess(res, 200, { ...result, clientPro: link.exists ? (link.get('clientPro') || null) : null });
+  } catch (err) {
+    console.error('POST /api/coach/clients/:clientUid/client-pro failed:', err);
+    return sendError(res, 500, 'coach.server_error', 'Could not update Client Pro.');
+  }
+});
+
+// POST /api/coach/business-waitlist — a coach asks to hear when Coach Business
+// (unlimited Client Pro seats and AI) opens. businessWaitlist/{uid}.
+app.post('/api/coach/business-waitlist', authenticateToken, async (req, res) => {
+  if (!firebaseEnabled) return sendError(res, 503, 'coach.firebase_disabled', 'Not available right now.');
+  try {
+    const uid = await resolveCallerUid(req.user);
+    if (!uid) return sendError(res, 409, 'coach.not_migrated', 'Your account needs to complete migration first. Contact support.');
+    const ref = db.collection('businessWaitlist').doc(uid);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      await ref.set({ username: req.user.username, joinedAt: new Date().toISOString(), source: String(req.body?.source || 'app').slice(0, 40) });
+    }
+    return sendSuccess(res, 200, { joined: true, alreadyJoined: snap.exists });
+  } catch (err) {
+    console.error('POST /api/coach/business-waitlist failed:', err.message);
+    return sendError(res, 500, 'coach.server_error', 'Could not join the waitlist.');
   }
 });
 
