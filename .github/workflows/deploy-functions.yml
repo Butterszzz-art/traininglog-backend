@@ -11,9 +11,21 @@ name: Deploy backend
 #   Artifact Registry Administrator, Cloud Build Editor, Cloud Scheduler Admin,
 #   Firebase Admin.
 # Function secrets (JWT_SECRET, …) stay in Secret Manager as today.
+#
+# "What to deploy" defaults to functions. Pick firestore:indexes after a
+# change to firestore.indexes.json (rules are never deployed from here).
 
 on:
   workflow_dispatch:
+    inputs:
+      only:
+        description: What to deploy (firebase deploy --only)
+        type: choice
+        default: functions
+        options:
+          - functions
+          - firestore:indexes
+          - functions,firestore:indexes
 
 permissions:
   contents: read
@@ -38,4 +50,4 @@ jobs:
       - uses: google-github-actions/auth@v2
         with:
           credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
-      - run: npx --yes firebase-tools@14 deploy --only functions --project pocketcoach-280c4 --non-interactive
+      - run: npx --yes firebase-tools@14 deploy --only "${{ inputs.only || 'functions' }}" --project pocketcoach-280c4 --non-interactive
