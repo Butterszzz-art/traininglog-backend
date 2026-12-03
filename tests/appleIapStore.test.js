@@ -154,7 +154,7 @@ test('verify: production build with a sandbox purchase falls back to sandbox and
   await withServer(s.router, async call => {
     const r = await call('POST', '/verify', 'Alice', { signedTransaction: jws('sandbox', tx()) });
     assert.equal(r.status, 200);
-    assert.deepEqual(r.body, { success: true, active: true, plan: 'pro' });
+    assert.deepEqual(r.body, { success: true, active: true, plan: 'pro', kind: 'subscription' });
     assert.equal(s.user().userPlan, 'pro');
     assert.equal(s.user().subSource, 'apple');
     assert.equal(s.user().appleEnvironment, 'Sandbox');
@@ -254,7 +254,9 @@ test('status: no secrets', async () => {
     assert.deepEqual(r.body, {
       success: true, enabled: true, environment: 'production', bundleId: BUNDLE,
       productIds: ['com.pocketcoach.app.pro.monthly', 'com.pocketcoach.app.pro.annual',
-        'com.pocketcoach.app.coach.monthly', 'com.pocketcoach.app.coach.annual'],
+        'com.pocketcoach.app.pro.annual.offseason', 'com.pocketcoach.app.coach.monthly', 'com.pocketcoach.app.coach.annual',
+        'com.pocketcoach.app.coach.founding.monthly', 'com.pocketcoach.app.pass.meet', 'com.pocketcoach.app.pass.prep',
+        'com.pocketcoach.app.lifetime'],
     });
   });
 });

@@ -110,7 +110,7 @@ async function run() {
     const tx = { productId: 'com.pocketcoach.app.pro.monthly', appAccountToken: aliceToken.toUpperCase(), originalTransactionId: '1000', expiresDate: NOW + 30 * DAY };
     const r = await call('POST', '/verify', 'Alice', { signedTransaction: jws('sandbox', tx) });
     assert.strictEqual(r.status, 200);
-    assert.deepStrictEqual(r.body, { success: true, active: true, plan: 'pro' });
+    assert.deepStrictEqual(r.body, { success: true, active: true, plan: 'pro', kind: 'subscription' });
     const e = entitlements.at(-1);
     assert.strictEqual(e.uid, 'uid_alice');
     assert.strictEqual(e.source, 'apple');

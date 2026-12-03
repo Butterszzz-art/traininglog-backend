@@ -11,6 +11,20 @@
 //   allowedFeatures    — when set, only these feature keys are allowed.
 //
 // Coach 'programGenerator: 100' is fair use, shown in the app as "unlimited".
+//
+// Coach AI fair use (PAY2-10 B): Coach and Founding Coach (same plan) get
+// 400 credits a month for AI the COACH triggers (drafting client messages,
+// the AI assistant, program generation, check-in summaries). One credit is
+// one tap-started AI call, so 400 credits = 400 standard calls. A Client Pro
+// client's AI is metered on the client's own account, never the coach's.
+// AI_COACH_MONTHLY_CREDITS overrides 400. Coach Business: unlimited.
+// Founder Lifetime resolves to plan 'pro' (tierFor), so it gets the Pro
+// allowance, not unlimited.
+function coachMonthly(env = process.env) {
+  const n = Number.parseInt(String(env.AI_COACH_MONTHLY_CREDITS || '').trim(), 10);
+  return Number.isFinite(n) && n >= 0 ? n : 400;
+}
+
 module.exports = {
   free: {
     monthly: 5, programGenerator: 0, draftMessage: 0, background: 0,
@@ -18,12 +32,16 @@ module.exports = {
       'sleep-insight', 'nutrition-review', 'program-analyser'],
   },
   pro: { monthly: 150, programGenerator: 10, draftMessage: 0, background: 100 },
-  coach: { monthly: 400, programGenerator: 100, draftMessage: 300, background: 100 },
+  coach: { monthly: coachMonthly(), programGenerator: 100, draftMessage: 300, background: 100 },
+  // Not sold yet (waitlist). Infinity = no monthly or sub-limit.
+  coachBusiness: { monthly: Infinity, programGenerator: Infinity, draftMessage: Infinity, background: 300, unlimited: true },
   // Client Pro (PAY2-9): Pro included by the client's coach, with a smaller
   // AI allowance and no program generator. Used when the effective plan
   // comes from source 'coach_client' (aiMeter tierFor).
   coach_client: { monthly: 30, programGenerator: 0, draftMessage: 0, background: 100 },
 };
+
+module.exports.coachMonthly = coachMonthly;
 
 // Every AI route → feature key. Paths are relative to /api/ai.
 // kind: 'credit' spends monthly credits; 'background' uses its own cap.

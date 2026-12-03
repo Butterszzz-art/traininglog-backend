@@ -9,7 +9,12 @@
 //   STRIPE_PRICE_FOUNDING_COACH_MONTHLY   Coach plan, capped at 50 live subs
 //   STRIPE_PRICE_PREP_PASS       one-off: 16 weeks of Pro
 //   STRIPE_PRICE_MEET_PASS       one-off: 8 weeks of Pro
-//   STRIPE_PRICE_LIFETIME        one-off: Founder Lifetime Pro, capped at 100
+//   STRIPE_PRICE_LIFETIME        one-off: Founder Lifetime Pro, capped at 100.
+//                                The price itself (currently €199) lives in
+//                                Stripe; the app shows what Stripe returns.
+//   STRIPE_COUPON_OFFSEASON      coupon id: €20 off once, Pro annual only
+//                                (off-season offer after a pass, src/offseason.js).
+//                                Unset: the offer is never shown.
 //   STRIPE_AUTOMATIC_TAX         "true" turns on Stripe Tax (default "false")
 //   PUBLIC_APP_URL               default https://pocketcoachcoms.org (APP_URL also read)
 //
@@ -57,6 +62,7 @@ function loadStripeConfig(env = process.env) {
     mode,
     prices,
     missingPrices,
+    coupons: { offseason: clean(env.STRIPE_COUPON_OFFSEASON) },
     automaticTax: clean(env.STRIPE_AUTOMATIC_TAX) === 'true',
     appUrl,
   };
@@ -68,6 +74,7 @@ function describeStripeConfig(cfg) {
   if (!cfg.webhookSecret) parts.push('STRIPE_WEBHOOK_SECRET missing — purchases will not reach accounts.');
   if (cfg.missingPrices.length) parts.push(`Unavailable (no price): ${cfg.missingPrices.join(', ')}.`);
   if (cfg.automaticTax) parts.push('Automatic tax on.');
+  if (!cfg.coupons || !cfg.coupons.offseason) parts.push('No STRIPE_COUPON_OFFSEASON: off-season offer off.');
   return parts.join(' ');
 }
 

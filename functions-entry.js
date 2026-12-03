@@ -88,3 +88,16 @@ exports.coachCheckInReminders = onSchedule({ schedule: 'every day 09:00', timeZo
   const { coaches, reminded } = await runCheckInReminders(db, { notify: args => coachNotifications.notifyCheckInRequest(db, args) });
   console.info(`[Automations] Check-in reminders: ${reminded} client(s) across ${coaches} coach(es)`);
 });
+
+// Daily payments jobs (src/paymentsDaily.js, PAY2-10): the top 5 coaches by
+// AI credits this month go to the server log (fair-use watch), and pass
+// holders get the off-season reminders (3 days before and 2 days after their
+// pass ends) while the offer is open.
+const paymentsDaily = require('./src/paymentsDaily');
+const push = require('./src/push');
+
+exports.paymentsDaily = onSchedule({ schedule: 'every day 08:15', timeZone: 'Europe/Amsterdam', secrets: [apnsKey] }, async () => {
+  if (!firebaseEnabled) return;
+  try { await paymentsDaily.logTopCoachAiSpend(db); } catch (err) { console.error('[AI fair use] summary failed:', err.message); }
+  try { await paymentsDaily.sendOffseasonReminders(db, { sender: push.getSender() }); } catch (err) { console.error('[offseason] reminders failed:', err.message); }
+});
