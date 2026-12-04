@@ -33,6 +33,7 @@ const coachGuide = require('./src/coachGuide');
 const fs = require('fs');
 const path = require('path');
 const { createModerationNotifier } = require('./src/moderationEmail');
+const { createAuthEmailRouter, createResendSender } = require('./src/authEmail');
 const { createFriendsRouter, deleteFriendships } = require('./src/routes/friends');
 const { createGroupsRouter, removeUserFromGroups } = require('./src/routes/groups');
 const { createFeedRouter, deleteFeedPosts } = require('./src/routes/feed');
@@ -1664,6 +1665,27 @@ app.post('/auth/signup-complete', loginLimiter, async (req, res) => {
     return sendError(res, 500, 'auth.signup_failed', 'Failed to complete signup.');
   }
 });
+
+// Branded password-reset and verification emails, sent through Resend
+// instead of Firebase's locked default templates — see src/authEmail.js.
+// Without RESEND_API_KEY these answer 503 email.unavailable and the app
+// falls back to Firebase's own emails.
+const authEmailLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, error: { code: 'auth.rate_limited', message: 'Too many email requests. Try again in 15 minutes.' } }
+});
+app.use('/auth/email', authEmailLimiter, createAuthEmailRouter({
+  express, fbAuth, db, firebaseEnabled, sendError, sendSuccess,
+  sendEmail: createResendSender({
+    apiKey: process.env.RESEND_API_KEY,
+    from: process.env.AUTH_EMAIL_FROM,
+    replyTo: process.env.AUTH_EMAIL_REPLY_TO,
+  }),
+  continueUrl: process.env.AUTH_EMAIL_CONTINUE_URL,
+}));
 
 // POST /auth/email-for-username — body { username }. Login is by username (plan:
 // required, not optional); Firebase authenticates by email, so resolve first.
