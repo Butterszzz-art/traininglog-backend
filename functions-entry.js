@@ -101,3 +101,36 @@ exports.paymentsDaily = onSchedule({ schedule: 'every day 08:15', timeZone: 'Eur
   try { await paymentsDaily.logTopCoachAiSpend(db); } catch (err) { console.error('[AI fair use] summary failed:', err.message); }
   try { await paymentsDaily.sendOffseasonReminders(db, { sender: push.getSender() }); } catch (err) { console.error('[offseason] reminders failed:', err.message); }
 });
+
+// Lifecycle emails (src/lifecycleEmails.js). Opt-in only (users/{uid}.emailPrefs),
+// and each send is recorded in users/{uid}/emailLog first, so a retried or
+// doubled run never emails anyone twice. Without RESEND_API_KEY they log.
+//   Mondays 08:00: last week's recap, or "we miss you" after 4+ idle weeks
+//   1st of the month 09:00: last month's summary
+const lifecycleEmails = require('./src/lifecycleEmails');
+const { createResendSender } = require('./src/authEmail');
+const firebaseAdmin = require('./firebaseAdmin');
+
+function lifecycleMailer() {
+  const cfg = lifecycleEmails.lifecycleConfigFromEnv();
+  return lifecycleEmails.createLifecycleMailer({
+    source: lifecycleEmails.createFirestoreSource({ db, FieldValue: firebaseAdmin.FieldValue, fbAuth: firebaseAdmin.auth }),
+    sendEmail: createResendSender({ apiKey: process.env.RESEND_API_KEY, from: cfg.from, replyTo: process.env.AUTH_EMAIL_REPLY_TO }),
+    ...cfg,
+  });
+}
+
+// JWT_SECRET signs the unsubscribe links (unless EMAIL_UNSUBSCRIBE_SECRET is set).
+const lifecycleOpts = { timeZone: 'Europe/Amsterdam', timeoutSeconds: 540, secrets: [resendApiKey, jwtSecret] };
+
+exports.weeklyRecapEmails = onSchedule({ ...lifecycleOpts, schedule: 'every monday 08:00' }, async () => {
+  if (!firebaseEnabled) return;
+  const counts = await lifecycleMailer().runWeekly();
+  console.info('[email] weekly run:', JSON.stringify(counts));
+});
+
+exports.monthlySummaryEmails = onSchedule({ ...lifecycleOpts, schedule: '0 9 1 * *' }, async () => {
+  if (!firebaseEnabled) return;
+  const counts = await lifecycleMailer().runMonthly();
+  console.info('[email] monthly run:', JSON.stringify(counts));
+});
