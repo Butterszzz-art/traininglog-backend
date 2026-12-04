@@ -34,6 +34,8 @@ const fs = require('fs');
 const path = require('path');
 const { createModerationNotifier } = require('./src/moderationEmail');
 const { createAuthEmailRouter, createResendSender } = require('./src/authEmail');
+const lifecycleEmails = require('./src/lifecycleEmails');
+const emailPrefs = require('./src/emailPrefs');
 const { createFriendsRouter, deleteFriendships } = require('./src/routes/friends');
 const { createGroupsRouter, removeUserFromGroups } = require('./src/routes/groups');
 const { createFeedRouter, deleteFeedPosts } = require('./src/routes/feed');
@@ -1591,6 +1593,7 @@ app.post('/auth/signup-complete', loginLimiter, async (req, res) => {
     return sendError(res, 400, 'auth.health_consent_required',
       'Consent to store your health and fitness data is required to use Pocket Coach.');
   }
+  const marketingOptIn = consents.marketingEmails === true;
 
   try {
     const usernameRef = db.collection('usernames').doc(username.toLowerCase());
@@ -1640,9 +1643,16 @@ app.post('/auth/signup-complete', loginLimiter, async (req, res) => {
         consents: {
           ageConfirmed: true,
           healthData: true,
+          // Optional, unticked by default: weekly recap, monthly summary
+          // and reminder emails (src/emailPrefs.js). Without it those stay
+          // off until switched on in Settings › Emails.
+          marketingEmails: marketingOptIn,
           termsVersion: TERMS_VERSION,
           acceptedAt: FieldValue.serverTimestamp()
-        }
+        },
+        ...(marketingOptIn ? {
+          emailPrefs: { weeklyRecap: true, monthlySummary: true, reminders: true, updatedAt: FieldValue.serverTimestamp(), source: 'signup' }
+        } : {})
       }, { merge: true });
     });
 
@@ -1653,6 +1663,12 @@ app.post('/auth/signup-complete', loginLimiter, async (req, res) => {
     });
 
     console.info(`[AUTH] Signup complete for "${username}" (uid ${fbUser.uid})`);
+    // Welcome email (transactional, once — emailLog guards retries). A mail
+    // problem must never fail the signup itself.
+    if (lifecycleMailer && fbUser.email) {
+      await lifecycleMailer.sendWelcome({ uid: fbUser.uid, email: fbUser.email, username })
+        .catch(err => console.error('[email] welcome failed:', err.message));
+    }
     return sendSuccess(res, 201, { username, referralCode });
   } catch (err) {
     if (err.code === 'auth.username_taken') {
@@ -1685,6 +1701,40 @@ app.use('/auth/email', authEmailLimiter, createAuthEmailRouter({
     replyTo: process.env.AUTH_EMAIL_REPLY_TO,
   }),
   continueUrl: process.env.AUTH_EMAIL_CONTINUE_URL,
+}));
+
+// Lifecycle emails (src/lifecycleEmails.js): welcome on signup and the
+// coach's new-client email here; weekly/monthly runs are scheduled in
+// functions-entry.js. Without RESEND_API_KEY they're logged, not sent.
+const lifecycleConfig = lifecycleEmails.lifecycleConfigFromEnv();
+const lifecycleMailer = firebaseEnabled ? lifecycleEmails.createLifecycleMailer({
+  source: lifecycleEmails.createFirestoreSource({ db, FieldValue, fbAuth }),
+  sendEmail: createResendSender({
+    apiKey: process.env.RESEND_API_KEY,
+    from: lifecycleConfig.from,
+    replyTo: process.env.AUTH_EMAIL_REPLY_TO,
+  }),
+  ...lifecycleConfig,
+}) : null;
+
+// One-click unsubscribe (RFC 8058) from the links and List-Unsubscribe
+// headers in those emails. Public: the signed token is the authorisation.
+const unsubscribeLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+if (firebaseEnabled) {
+  app.use('/email', unsubscribeLimiter, emailPrefs.createUnsubscribeRouter({
+    express, db, FieldValue, secret: lifecycleConfig.secret, renderPage: lifecycleEmails.renderUnsubscribePage,
+  }));
+}
+
+// GET/PUT /api/email-preferences — the app's Settings › Emails toggles.
+app.use('/api/email-preferences', authenticateToken, emailPrefs.createPreferencesRouter({
+  express, db, FieldValue, sendError, sendSuccess,
+  resolveUid: user => (firebaseEnabled ? resolveCallerUid(user) : null),
 }));
 
 // POST /auth/email-for-username — body { username }. Login is by username (plan:
@@ -4738,7 +4788,7 @@ app.post('/api/client/coach-code', authenticateToken, coachCodeRedeemLimiter, as
       await batch.commit();
       await coachNotifications.coachInviteAccepted(db, { coachUsername, clientUsername: req.user.username })
         .catch(err => console.error('[coach code] notification failed:', err.message));
-      await welcomeNewClient({ coachUid, coachUsername, clientUid, clientUsername: req.user.username });
+      await welcomeNewClient({ coachUid, coachUsername, clientUid, clientUsername: req.user.username, via: 'coach_code' });
     }
 
     await coachCodes.grant(clientUid, { coachUid, coachUsername, code });
@@ -4935,14 +4985,22 @@ app.get('/api/client/coach-assignment', authenticateToken, async (req, res) => {
 
 // The coach's welcome automation, for a client who just became active. The
 // message is a normal coach note, so it shows in the thread and notifies.
-function welcomeNewClient(args) {
-  return coachAutomations.sendWelcome(db, {
+async function welcomeNewClient({ via, ...args }) {
+  // Also email the coach that a client joined (src/lifecycleEmails.js), in
+  // parallel with the welcome note; a mail failure only logs.
+  const coachEmail = lifecycleMailer
+    ? lifecycleMailer.sendCoachNewClient({ coachUid: args.coachUid, clientUid: args.clientUid, clientUsername: args.clientUsername, via })
+      .catch(err => console.error('[email] new-client email failed:', err.message))
+    : null;
+  const welcomed = await coachAutomations.sendWelcome(db, {
     ...args,
     onSent: async ({ coachUid, clientUid, coachUsername, clientUsername, text }) => {
       await coachMessages.recordCoachNote(db, { coachUid, clientUid, text });
       await coachNotifications.notifyCoachNote(db, { coachUsername, clientUsername });
     },
   });
+  await coachEmail;
+  return welcomed;
 }
 
 const coachNoteLimiter = rateLimit({

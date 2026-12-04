@@ -15,18 +15,13 @@
 //   AUTH_EMAIL_REPLY_TO       reply-to, default the sender address
 //   AUTH_EMAIL_CONTINUE_URL   where Firebase's action page sends people after
 //                             they finish (must be an authorized domain)
+const { renderLayout, textFooter, escapeHtml, paragraph, button, smallText, divider, BRAND } = require('./emailLayout');
+
 const RESEND_URL = 'https://api.resend.com/emails';
 const DEFAULT_FROM = 'Pocket Coach <armanbahali@pocketcoachcoms.org>';
-const LOGO_URL = 'https://pocketcoachcoms.org/public/icons/icon-192.png';
-const SITE_URL = 'https://pocketcoachcoms.org';
-const BRAND = '#2d7d5b';
 // Same rule as server.js's USERNAME_RE.
 const USERNAME_RE = /^[a-zA-Z0-9_.-]{2,64}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-function escapeHtml(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
 
 // "armanbahali@gmail.com" -> "ar•••••••i@gmail.com": enough for someone to
 // recognise their own inbox without handing the full address to anyone who
@@ -59,59 +54,27 @@ const COPY = {
   },
 };
 
-// Table layout with inline styles: the only thing Gmail, Outlook and Apple
-// Mail all render the same way.
 function renderEmail(kind, { link, name } = {}) {
   const c = COPY[kind];
   if (!c) throw new Error(`Unknown email kind: ${kind}`);
-  const greeting = name ? `Hi ${escapeHtml(name)},` : 'Hi there,';
   const safeLink = escapeHtml(link);
-  const font = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
-  const year = new Date().getFullYear();
+  const blocks = [
+    paragraph(c.intro, { margin: '0 0 28px' }),
+    button(c.button, link, { margin: '0 0 28px' }),
+    smallText(c.expiry, { margin: '0 0 20px' }),
+    paragraph('Button not working? Paste this link into your browser:', { size: 13, color: '#7a847e', margin: '0 0 6px' }),
+    `<p style="margin:0 0 24px;font-size:13px;line-height:1.5;word-break:break-all;"><a href="${safeLink}" style="color:${BRAND};">${safeLink}</a></p>`,
+    divider(),
+    smallText(c.ignore, { margin: '0' }),
+  ].join('\n        ');
 
-  const html = `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="color-scheme" content="light">
-<meta name="supported-color-schemes" content="light">
-<title>${escapeHtml(c.subject)}</title>
-</head>
-<body style="margin:0;padding:0;background:#f2f4f3;">
-<div style="display:none;max-height:0;overflow:hidden;opacity:0;">${escapeHtml(c.preheader)}</div>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f2f4f3;">
-  <tr><td align="center" style="padding:32px 16px;">
-    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:520px;">
-      <tr><td align="center" style="padding:0 0 20px;">
-        <a href="${SITE_URL}" style="text-decoration:none;">
-          <img src="${LOGO_URL}" width="56" height="56" alt="Pocket Coach" style="display:block;border:0;border-radius:14px;">
-        </a>
-      </td></tr>
-      <tr><td style="background:#ffffff;border-radius:16px;border:1px solid #e3e8e5;padding:36px 32px;font-family:${font};color:#18201c;">
-        <h1 style="margin:0 0 20px;font-size:22px;line-height:1.3;font-weight:700;color:#0b130d;">${escapeHtml(c.heading)}</h1>
-        <p style="margin:0 0 12px;font-size:16px;line-height:1.55;">${greeting}</p>
-        <p style="margin:0 0 28px;font-size:16px;line-height:1.55;">${escapeHtml(c.intro)}</p>
-        <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 28px;">
-          <tr><td align="center" bgcolor="${BRAND}" style="border-radius:10px;">
-            <a href="${safeLink}" style="display:inline-block;padding:14px 28px;font-family:${font};font-size:16px;font-weight:600;color:#ffffff;text-decoration:none;border-radius:10px;">${escapeHtml(c.button)}</a>
-          </td></tr>
-        </table>
-        <p style="margin:0 0 20px;font-size:14px;line-height:1.5;color:#55605a;">${escapeHtml(c.expiry)}</p>
-        <p style="margin:0 0 6px;font-size:13px;line-height:1.5;color:#7a847e;">Button not working? Paste this link into your browser:</p>
-        <p style="margin:0 0 24px;font-size:13px;line-height:1.5;word-break:break-all;"><a href="${safeLink}" style="color:${BRAND};">${safeLink}</a></p>
-        <hr style="border:0;border-top:1px solid #e3e8e5;margin:0 0 20px;">
-        <p style="margin:0;font-size:14px;line-height:1.5;color:#55605a;">${escapeHtml(c.ignore)}</p>
-      </td></tr>
-      <tr><td align="center" style="padding:24px 16px 0;font-family:${font};font-size:12px;line-height:1.6;color:#8a948e;">
-        Questions? Just reply to this email.<br>
-        &copy; ${year} Pocket Coach &middot; <a href="${SITE_URL}" style="color:#8a948e;">pocketcoachcoms.org</a>
-      </td></tr>
-    </table>
-  </td></tr>
-</table>
-</body>
-</html>`;
+  const html = renderLayout({
+    title: c.subject,
+    preheader: c.preheader,
+    heading: c.heading,
+    greeting: name ? `Hi ${name},` : 'Hi there,',
+    blocks,
+  });
 
   const text = [
     c.heading,
@@ -125,23 +88,25 @@ function renderEmail(kind, { link, name } = {}) {
     c.expiry,
     '',
     c.ignore,
-    '',
-    '— Pocket Coach',
-    SITE_URL,
-  ].join('\n');
+  ].join('\n') + '\n' + textFooter();
 
   return { subject: c.subject, html, text };
 }
 
+// Sends through Resend's HTTP API. Each message may override `from` and add
+// `headers` (List-Unsubscribe for lifecycle emails) and `tags`.
 function createResendSender({ apiKey, from = DEFAULT_FROM, replyTo, fetchImpl = globalThis.fetch } = {}) {
   if (!apiKey) return null;
   const sender = from || DEFAULT_FROM;
   const reply = replyTo || (sender.match(/<([^>]+)>/)?.[1] ?? sender);
-  return async function sendEmail({ to, subject, html, text }) {
+  return async function sendEmail({ to, subject, html, text, from: fromOverride, headers, tags }) {
+    const body = { from: fromOverride || sender, to: [to], reply_to: reply, subject, html, text };
+    if (headers && Object.keys(headers).length) body.headers = headers;
+    if (Array.isArray(tags) && tags.length) body.tags = tags;
     const res = await fetchImpl(RESEND_URL, {
       method: 'POST',
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ from: sender, to: [to], reply_to: reply, subject, html, text }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) {
@@ -230,4 +195,4 @@ function createAuthEmailRouter({ express, fbAuth, db, firebaseEnabled, sendEmail
   return router;
 }
 
-module.exports = { renderEmail, createResendSender, createAuthEmailRouter, maskEmail, DEFAULT_FROM };
+module.exports = { renderEmail, createResendSender, createAuthEmailRouter, maskEmail, DEFAULT_FROM, EMAIL_RE };
