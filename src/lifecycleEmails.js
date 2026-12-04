@@ -289,12 +289,12 @@ function renderUnsubscribePage({ state, label, token }) {
       heading: "You're unsubscribed",
       blocks: [
         L.paragraph(`You won't get ${label} any more.`),
-        L.smallText('Changed your mind? Turn them back on in the app under Settings › Emails.', { margin: '0' }),
+        L.smallText('Changed your mind? Turn them back on in the app under Settings › Reminders.', { margin: '0' }),
       ],
     },
     invalid: {
       heading: 'Link not valid',
-      blocks: [L.paragraph('This unsubscribe link is broken or incomplete. You can turn emails off in the app under Settings › Emails, or reply to any of our emails and we’ll do it for you.')],
+      blocks: [L.paragraph('This unsubscribe link is broken or incomplete. You can turn emails off in the app under Settings › Reminders, or reply to any of our emails and we’ll do it for you.')],
     },
     error: {
       heading: 'Something went wrong',

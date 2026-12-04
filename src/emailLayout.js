@@ -125,7 +125,7 @@ function renderLayout({ title, preheader, heading, greeting, blocks, footerNote 
   const footerLines = [];
   if (footerReason) footerLines.push(escapeHtml(footerReason));
   if (unsubscribeUrl) {
-    footerLines.push(`<a href="${escapeHtml(unsubscribeUrl)}" style="color:#8a948e;">Unsubscribe</a> &middot; or change which emails you get in the app under Settings &rsaquo; Emails.`);
+    footerLines.push(`<a href="${escapeHtml(unsubscribeUrl)}" style="color:#8a948e;">Unsubscribe</a> &middot; or change which emails you get in the app under Settings &rsaquo; Reminders.`);
   }
   if (footerNote) footerLines.push(escapeHtml(footerNote));
   footerLines.push(`&copy; ${year} Pocket Coach &middot; <a href="${SITE_URL}" style="color:#8a948e;">pocketcoachcoms.org</a>`);
