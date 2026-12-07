@@ -122,6 +122,16 @@ const sendSuccess = (res, status, data = {}) => res.status(status).json({ succes
     r = await call('POST', '/api/coach/nutrition-plans/np_low/assign', 'coach', { clientUid: 'u1' });
     check('a plan with problems is refused', r.status === 422 && r.body.error.code === 'nutrition_plans.problems');
 
+    // Training / rest split: the snapshot carries both days and the weekday pattern.
+    const split = Model.example();
+    split.phases.find(ph => ph.id === 'ph_rec').restKcalLess = 400;
+    await call('PUT', '/api/coach/nutrition-plans/np_split', 'coach', split);
+    r = await call('POST', '/api/coach/nutrition-plans/np_split/assign', 'coach', { clientUid: 'u1', startDate: '2027-01-04', quiet: true });
+    const w3 = db.docs.get('users/u1/coachAssignment/c1').nutritionPlan.weeks[2];
+    check('a split week sends training and rest days', r.status === 200 && w3.avgKcal === 2100 && w3.rest && w3.kcal - w3.rest.kcal === 400);
+    check('the weekday pattern goes with it', db.docs.get('users/u1/coachAssignment/c1').nutritionPlan.schedule.wed === 'rest');
+    check("macroTargets use this week's training day", db.docs.get('users/u1/coachAssignment/c1').macroTargets.calories === w3.kcal);
+
     check('currentTargets falls back to the next week with numbers', currentTargets({ weeks: [{ from: '2027-01-04', to: '2027-01-10', kcal: null }, { from: '2027-01-11', to: '2027-01-17', kcal: 2000, protein: 150, carbs: 200, fat: 60 }] }, '2027-01-05').calories === 2000);
   } finally {
     server.close();

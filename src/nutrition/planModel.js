@@ -14,6 +14,13 @@
  * a phase, with optional overrides, the program block it lines up with and a
  * note. Adjustment rules ("when / situation / action") sit beside it.
  *
+ * Training / rest days: a phase (or one week) can give rest days fewer kcal
+ * than training days. The week's kcal stays the daily average over the week;
+ * training days get more and rest days less so the average holds, with the
+ * same protein and fat, so only carbs move. The plan's training weekdays say
+ * how many training days a week there are and, unless the client picks their
+ * own days, which ones (the phone's Macros tab follows that pattern).
+ *
  * Plans live in the coach's library (coaches/{uid}/nutritionPlans) with or
  * without a client, so a coach can build one before the client has the app
  * and assign it later. Assigning sends a snapshot (toSnapshot) to the client:
@@ -36,6 +43,8 @@
   const MAX_RULES = 40;
   const KCAL_MODES = ['log', 'offset', 'fixed'];
   const GOAL_MODES = ['measure', 'stable', 'range', 'text'];
+  const WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+  const DEFAULT_TRAINING_DAYS = ['mon', 'tue', 'thu', 'fri'];
   const COLORS = ['#7c8a99', '#c0563f', '#d39b3a', '#4f8a6b', '#4f6fa8', '#8a5fa8', '#b0607e', '#5a9aa8'];
 
   const num = (v, min, max) => {
@@ -90,6 +99,8 @@
       // stable: how much drift per week still counts as stable (kg).
       goalTolerance: num(x.goalTolerance, 0, 5) ?? 0.2,
       goalText: text(x.goalText, 80),
+      // Rest days get this many kcal less than training days (0 = same every day).
+      restKcalLess: num(x.restKcalLess, 0, 2000) ?? 0,
     };
   }
 
@@ -110,6 +121,11 @@
       bodyweightKg: num(x.bodyweightKg, 30, 300) ?? 80,
       maintenanceKcal: num(x.maintenanceKcal, 800, 8000) ?? 2400,
       fatPerKg: num(x.fatPerKg, 0.3, 3) ?? 0.8,
+      trainingWeekdays: Array.isArray(x.trainingWeekdays)
+        ? WEEKDAYS.filter(d => x.trainingWeekdays.includes(d))
+        : DEFAULT_TRAINING_DAYS.slice(),
+      // true = the client marks training days themselves in the Macros tab.
+      clientPicksDays: x.clientPicksDays === true,
     };
   }
 
@@ -121,6 +137,7 @@
       kcal: num(x.kcal, 0, 10000),                // overrides (null = from the phase)
       protein: num(x.protein, 0, 1000),
       fat: num(x.fat, 0, 1000),
+      restKcalLess: num(x.restKcalLess, 0, 2000), // null = from the phase
       block: text(x.block, 60),
       note: text(x.note, 300),
     };
@@ -251,9 +268,30 @@
    * sets one. Carbs fill the kcal left after protein and fat (null on a
    * log-only week, which has no kcal target).
    */
+  /** One day's macros: protein and fat as given (fat trimmed if needed), carbs fill the kcal. */
+  function dayMacros(kcal, protein, fat) {
+    let f = fat;
+    if (protein * 4 + f * 9 > kcal) f = Math.max(0, Math.floor((kcal - protein * 4) / 9));
+    return { kcal, protein, carbs: Math.max(0, Math.round((kcal - protein * 4 - f * 9) / 4)), fat: f };
+  }
+
+  /** Training days per week for the split (the plan's weekdays; 4 if none are set). */
+  function trainingDayCount(settings) {
+    const n = (settings.trainingWeekdays || []).length;
+    return n >= 1 && n <= 7 ? n : 4;
+  }
+
+  /** Training and rest kcal around a weekly average, rest days `less` kcal lower. */
+  function splitKcal(avg, less, trainingDays) {
+    if (!less || trainingDays >= 7) return { training: avg, rest: null };
+    const training = Math.round(avg + less * (7 - trainingDays) / 7);
+    return { training, rest: Math.max(0, training - Math.round(less)) };
+  }
+
   function computeWeeks(input) {
     const plan = normalize(input);
     const byId = new Map(plan.phases.map(ph => [ph.id, ph]));
+    const trainingDays = trainingDayCount(plan.settings);
     let bw = plan.settings.bodyweightKg;
     return plan.weeks.map((w, i) => {
       const ph = byId.get(w.phaseId) || plan.phases[0];
@@ -263,12 +301,17 @@
       const kcal = w.kcal != null ? Math.round(w.kcal) : phaseKcal == null ? null : Math.round(phaseKcal);
       const protein = w.protein != null ? Math.round(w.protein) : Math.round(bw * ph.proteinPerKg);
       const fatPerKg = ph.fatPerKg != null ? ph.fatPerKg : plan.settings.fatPerKg;
-      let fat = w.fat != null ? Math.round(w.fat) : Math.round(bw * fatPerKg);
-      let carbs = null;
+      const fat = w.fat != null ? Math.round(w.fat) : Math.round(bw * fatPerKg);
+      const restKcalLess = w.restKcalLess != null ? Math.round(w.restKcalLess) : Math.round(ph.restKcalLess || 0);
+      let training = null;
+      let rest = null;
       if (kcal != null) {
-        // Never let protein + fat exceed the kcal: trim fat first.
-        if (protein * 4 + fat * 9 > kcal) fat = Math.max(0, Math.floor((kcal - protein * 4) / 9));
-        carbs = Math.max(0, Math.round((kcal - protein * 4 - fat * 9) / 4));
+        const k = splitKcal(kcal, restKcalLess, trainingDays);
+        // Same fat on both days: the lower day decides if it has to be trimmed.
+        const lowest = k.rest == null ? k.training : k.rest;
+        const dayFat = dayMacros(lowest, protein, fat).fat;
+        training = dayMacros(k.training, protein, dayFat);
+        rest = k.rest == null ? null : dayMacros(k.rest, protein, dayFat);
       }
       return {
         week: i + 1,
@@ -276,16 +319,20 @@
         phase: ph.name,
         color: ph.color,
         logOnly,
-        kcal,
+        kcal, // the daily average over the week
         protein,
-        carbs,
-        fat: kcal == null ? null : fat,
+        // Training day (= every day without a split); rest day only with a split.
+        training,
+        rest,
+        restKcalLess: kcal == null ? 0 : restKcalLess,
+        carbs: training ? training.carbs : null,
+        fat: training ? training.fat : null,
         bodyweightKg: round1(bw),
         goal: goalLine(ph, bw),
         goalRange: goalRangeKg(ph, bw),
         block: w.block,
         note: w.note,
-        overridden: { kcal: w.kcal != null, protein: w.protein != null, fat: w.fat != null, bodyweightKg: w.bodyweightKg != null },
+        overridden: { kcal: w.kcal != null, protein: w.protein != null, fat: w.fat != null, bodyweightKg: w.bodyweightKg != null, restKcalLess: w.restKcalLess != null },
       };
     });
   }
@@ -307,8 +354,9 @@
     const out = [];
     if (!plan.weeks.length) out.push('Add at least one week.');
     computeWeeks(plan).forEach(r => {
-      if (r.kcal != null && r.kcal < 1000) out.push('Week ' + r.week + ': ' + r.kcal + ' kcal is very low. Check the inputs.');
-      if (r.kcal != null && r.protein * 4 > r.kcal) out.push('Week ' + r.week + ': protein alone is more than the kcal target.');
+      const low = r.rest ? r.rest.kcal : r.kcal;
+      if (low != null && low < 1000) out.push('Week ' + r.week + ': ' + low + ' kcal' + (r.rest ? ' on rest days' : '') + ' is very low. Check the inputs.');
+      if (low != null && r.protein * 4 > low) out.push('Week ' + r.week + ': protein alone is more than the ' + (r.rest ? 'rest-day ' : '') + 'kcal target.');
     });
     return out;
   }
@@ -321,23 +369,35 @@
   function toSnapshot(input, startDate) {
     const plan = normalize(input);
     const start = isIso(startDate) ? startDate : (plan.startDate || nextMonday());
+    const rows = computeWeeks(plan);
+    const days = plan.settings.trainingWeekdays;
+    // Which weekdays are training days, for the phone; only when some week
+    // has a split and the coach picked the days.
+    const schedule = rows.some(r => r.rest) && !plan.settings.clientPicksDays && days.length
+      ? Object.fromEntries(WEEKDAYS.map(d => [d, days.includes(d) ? 'training' : 'rest']))
+      : null;
     return {
       schema: SCHEMA,
       planId: plan.id,
       name: plan.name,
       startDate: start,
       note: plan.notes,
-      weeks: computeWeeks(plan).map(r => ({
+      schedule,
+      weeks: rows.map(r => ({
         week: r.week,
         from: addDays(start, (r.week - 1) * 7),
         to: addDays(start, r.week * 7 - 1),
         phase: r.phase,
         color: r.color,
         logOnly: r.logOnly,
-        kcal: r.kcal,
+        // Training-day numbers (every day when there's no split), so an app
+        // that only knows one target per week still gets a sensible one.
+        kcal: r.training ? r.training.kcal : null,
         protein: r.protein,
         carbs: r.carbs,
         fat: r.fat,
+        avgKcal: r.kcal,
+        rest: r.rest ? { kcal: r.rest.kcal, protein: r.rest.protein, carbs: r.rest.carbs, fat: r.rest.fat } : null,
         bodyweightKg: r.bodyweightKg,
         goal: r.goal,
         block: r.block,
@@ -360,23 +420,29 @@
    */
   function toMacroPhases(snapshot) {
     const weeks = snapshot && Array.isArray(snapshot.weeks) ? snapshot.weeks : [];
-    return weeks.filter(w => !w.logOnly && w.kcal != null && w.carbs != null && w.fat != null).map(w => ({
-      from: w.from,
-      to: w.to,
-      type: 'nutrition',
-      phaseId: 'w' + w.week,
-      phaseName: w.phase,
-      week: w.week,
-      days: { training: { protein: w.protein, carbs: w.carbs, fat: w.fat, calories: w.kcal } },
-      schedule: null,
-      note: w.note || '',
-    }));
+    const schedule = snapshot && snapshot.schedule ? snapshot.schedule : null;
+    return weeks.filter(w => !w.logOnly && w.kcal != null && w.carbs != null && w.fat != null).map(w => {
+      const days = { training: { protein: w.protein, carbs: w.carbs, fat: w.fat, calories: w.kcal } };
+      if (w.rest) days.rest = { protein: w.rest.protein, carbs: w.rest.carbs, fat: w.rest.fat, calories: w.rest.kcal };
+      return {
+        from: w.from,
+        to: w.to,
+        type: 'nutrition',
+        phaseId: 'w' + w.week,
+        phaseName: w.phase,
+        week: w.week,
+        days,
+        // The weekday pattern only matters in weeks that have a rest day.
+        schedule: w.rest ? schedule : null,
+        note: w.note || '',
+      };
+    });
   }
 
   const api = {
-    SCHEMA, MAX_WEEKS, MAX_PHASES, MAX_RULES, KCAL_MODES, GOAL_MODES, COLORS,
+    SCHEMA, MAX_WEEKS, MAX_PHASES, MAX_RULES, KCAL_MODES, GOAL_MODES, COLORS, WEEKDAYS,
     blank, example, normalize, defaultPhases, phase, computeWeeks, phaseRuns, problems,
-    goalLine, toSnapshot, weekFor, toMacroPhases, nextMonday, addDays, isIso, uid,
+    goalLine, splitKcal, trainingDayCount, toSnapshot, weekFor, toMacroPhases, nextMonday, addDays, isIso, uid,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.NutritionPlanModel = api;
