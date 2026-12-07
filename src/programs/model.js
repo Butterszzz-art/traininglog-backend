@@ -15,7 +15,8 @@
  *     weeks: [{ week, label, note, block?, deload?, days: [{ dayId, weekday 1-7, label, focus, notes,
  *       exercises: [{ id, name, type, sets, repsMin, repsMax, rir, lastSetRir,
  *                     restSec, restSecMax, notes, loadPct?, loadKg?, muscle? }] }] }
- *             | { week, sameAs, block?, deload? } ] }
+ *             | { week, sameAs, block?, deload? }
+ *             | { week, label, note, block?, break: reason, days: [] } ] }
  *
  * Blocks are mesocycles: each week names the block it belongs to (`block` =
  * a block id) and may be a deload week. A block's weeks are the weeks that
@@ -27,6 +28,11 @@
  * for muscles where they differ from DEFAULT_LANDMARKS. A row's `muscle`
  * overrides the muscle the caller's name lookup would give it. The model has
  * no exercise→muscle table: callers pass `muscleOf(row)`.
+ *
+ * Break weeks: `break` (a BREAK_REASONS key: holiday, illness, …) marks a
+ * planned week without training inside the program. It has no days; the
+ * week's note says more ("Family trip, walk daily"). Progression, copying
+ * and validation step over it, and the app shows it as a week off.
  *
  * The optional keys are left out when not set, so programs without them
  * read exactly as before.
@@ -68,6 +74,12 @@
     adductors: { mev: 2, mav: 8, mrv: 14 },
     abductors: { mev: 2, mav: 8, mrv: 14 },
     abs: { mev: 4, mav: 16, mrv: 25 },
+  };
+  // Why a program has a week off. Keys are stored; labels are shown.
+  const BREAK_REASONS = {
+    holiday: 'Holiday', illness: 'Illness', injury: 'Injury', travel: 'Travel',
+    competition: 'Competition / event', work: 'Work / exams', life: 'Life stress',
+    rest: 'Planned rest', other: 'Other',
   };
   const LIMITS = { weeks: 52, days: 7, exercises: 20, name: 80, label: 40, focus: 60, notes: 300, programNotes: 4000, rules: 20, blocks: 16, blockGoal: 200 };
 
@@ -385,7 +397,7 @@
   }
 
   function isLibraryShape(p) {
-    const firstDays = Array.isArray(p.days) ? p.days : (Array.isArray(p.weeks) && p.weeks.find(w => Array.isArray(w && w.days)) || {}).days;
+    const firstDays = Array.isArray(p.days) ? p.days : (Array.isArray(p.weeks) && p.weeks.find(w => w && Array.isArray(w.days) && w.days.length) || {}).days;
     const ex = Array.isArray(firstDays) && firstDays.find(d => d && Array.isArray(d.exercises) && d.exercises.length);
     return !!(ex && Array.isArray(ex.exercises[0].sets));
   }
@@ -404,7 +416,8 @@
       exercises: (d.exercises || []).map(rowFromLibraryExercise),
     }));
     const weeks = Array.isArray(p.weeks) && p.weeks.length
-      ? p.weeks.map(w => (w && w.sameAs ? { week: w.week, sameAs: w.sameAs, label: w.label } : { week: w.week, label: w.label, note: w.phase || w.note || '', days: convertDays(w.days) }))
+      ? p.weeks.map(w => (w && w.break ? { week: w.week, label: w.label, note: w.breakNote || '', break: w.break, days: [] }
+        : w && w.sameAs ? { week: w.week, sameAs: w.sameAs, label: w.label } : { week: w.week, label: w.label, note: w.phase || w.note || '', days: convertDays(w.days) }))
       : [{ week: 1, days: convertDays(p.days) }];
     return { name: p.title || p.name, notes: p.summary || p.notes, progressionNotes: p.progressionNotes, rules: p.rules, weeks };
   }
@@ -440,9 +453,10 @@
       blocks.push({ id, name, goal: str(b.goal, LIMITS.blockGoal) });
     });
     const blockIds = new Set(blocks.map(b => b.id));
+    const breakOf = src2 => (typeof src2.break === 'string' && BREAK_REASONS[src2.break] ? src2.break : null);
     const weekExtras = src2 => Object.assign({},
       typeof src2.block === 'string' && blockIds.has(src2.block) ? { block: src2.block } : {},
-      src2.deload === true ? { deload: true } : {});
+      src2.deload === true && !breakOf(src2) ? { deload: true } : {});
     const rawWeeks = (Array.isArray(p.weeks) ? p.weeks : []).slice(0, LIMITS.weeks);
     const weeks = [];
     rawWeeks.forEach((w, i) => {
@@ -450,7 +464,11 @@
       const week = i + 1; // weeks are always 1..N in order
       const label = str(src2.label, LIMITS.label) || 'Week ' + week;
       const sameAs = int(src2.sameAs, 1, LIMITS.weeks);
-      if (sameAs && sameAs < week && weeks[sameAs - 1] && weeks[sameAs - 1].days) {
+      if (breakOf(src2)) {
+        weeks.push(Object.assign({ week, label, note: str(src2.note, LIMITS.notes) }, weekExtras(src2), { break: breakOf(src2), days: [] }));
+        return;
+      }
+      if (sameAs && sameAs < week && weeks[sameAs - 1] && weeks[sameAs - 1].days && !weeks[sameAs - 1].break) {
         weeks.push(Object.assign({ week, label, sameAs }, weekExtras(src2)));
         return;
       }
@@ -481,6 +499,18 @@
     return (target && target.days) || [];
   }
 
+  /** Whether 1-based `week` is a planned break (no training). */
+  function isBreak(program, week) {
+    const w = program && program.weeks ? program.weeks[week - 1] : null;
+    return !!(w && w.break);
+  }
+
+  /** The first week that is not a break (1 when every week is one). */
+  function firstTrainingWeek(program) {
+    const i = program && program.weeks ? program.weeks.findIndex(w => !w.break) : -1;
+    return i === -1 ? 1 : i + 1;
+  }
+
   function stats(program) {
     const weekCount = program.weeks.length;
     let exerciseCount = 0;
@@ -490,13 +520,14 @@
       dayCount = Math.max(dayCount, days.length);
       days.forEach(d => { exerciseCount += d.exercises.length; });
     }
-    const weekdays = Array.from(new Set(weekDays(program, 1).map(d => d.weekday).filter(Boolean))).sort();
-    return { weekCount, dayCount, exerciseCount, weekdays, blockCount: (program.blocks || []).length };
+    const weekdays = Array.from(new Set(weekDays(program, firstTrainingWeek(program)).map(d => d.weekday).filter(Boolean))).sort();
+    const breakCount = program.weeks.filter(w => w.break).length;
+    return { weekCount, dayCount, exerciseCount, weekdays, blockCount: (program.blocks || []).length, breakCount };
   }
 
   /**
    * The program's mesocycles in week order: one entry per consecutive run of
-   * weeks in the same block, { block: {id,name,goal} | null, from, to, deloads: [week] }.
+   * weeks in the same block, { block: {id,name,goal} | null, from, to, deloads: [week], breaks: [week] }.
    * Weeks outside any block form runs with block null.
    */
   function blockRuns(program) {
@@ -506,8 +537,9 @@
       const block = (w.block && byId.get(w.block)) || null;
       const last = runs[runs.length - 1];
       if (last && last.block === block) last.to = w.week;
-      else runs.push({ block, from: w.week, to: w.week, deloads: [] });
+      else runs.push({ block, from: w.week, to: w.week, deloads: [], breaks: [] });
       if (w.deload) runs[runs.length - 1].deloads.push(w.week);
+      if (w.break) runs[runs.length - 1].breaks.push(w.week);
     });
     return runs;
   }
@@ -559,9 +591,14 @@
     const start = Math.max(1, from);
     const end = Math.min(to, next.weeks.length);
     if (end < start) return next;
-    const template = clone(weekDays(program, start));
-    const deloadLast = !!o.deloadLast && end > start;
-    const training = (deloadLast ? end - 1 : end) - start + 1;
+    // Break weeks inside the range are left as they are.
+    const trainWeeks = [];
+    for (let n = start; n <= end; n++) if (!next.weeks[n - 1].break) trainWeeks.push(n);
+    if (!trainWeeks.length) return next;
+    const template = clone(weekDays(program, trainWeeks[0]));
+    const deloadLast = !!o.deloadLast && trainWeeks.length > 1;
+    const lastWeek = trainWeeks[trainWeeks.length - 1];
+    const training = trainWeeks.length - (deloadLast ? 1 : 0);
     const rirStart = num(o.rirStart, 0, 10);
     const rirEnd = num(o.rirEnd, 0, 10);
     const setsMax = int(o.setsMax, 1, 20) || 20;
@@ -609,9 +646,8 @@
     });
     const blockSets = e => (heldSets.has(e) ? heldSets.get(e) : e.sets);
 
-    for (let week = start; week <= end; week++) {
-      const k = week - start;
-      const isDeload = deloadLast && week === end;
+    trainWeeks.forEach((week, k) => {
+      const isDeload = deloadLast && week === lastWeek;
       const t = training > 1 ? Math.min(1, k / (training - 1)) : 0;
       const days = template.map(td => Object.assign(clone(td), {
         exercises: td.exercises.map((e, j) => {
@@ -659,7 +695,7 @@
       if (isDeload) keep.deload = true;
       else if (w.deload && !(deloadLast)) keep.deload = true;
       next.weeks[week - 1] = Object.assign(keep, { days });
-    }
+    });
     return readProgram(next) || next;
   }
 
@@ -683,7 +719,7 @@
     let base = null;
     if (prev) {
       let w = prev.from;
-      while (w < prev.to && prev.deloads.includes(w)) w++;
+      while (w < prev.to && (prev.deloads.includes(w) || prev.breaks.includes(w))) w++;
       base = muscleSets(program, w, o.muscleOf);
     }
     const here = muscleSets(program, from, o.muscleOf);
@@ -719,11 +755,12 @@
       if (seenBlocks.has(r.block.id)) add({ week: r.from }, r.block.name + ' is split: weeks ' + r.from + '–' + r.to + ' are apart from its other weeks.');
       seenBlocks.add(r.block.id);
     });
-    const firstWeekdays = JSON.stringify(weekDays(program, 1).map(d => d.weekday));
+    const first = firstTrainingWeek(program);
+    const firstWeekdays = JSON.stringify(weekDays(program, first).map(d => d.weekday));
     program.weeks.forEach(w => {
-      if (w.sameAs) return;
+      if (w.sameAs || w.break) return;
       if (!w.days.length) add({ week: w.week }, 'Week ' + w.week + ' has no training days.');
-      if (JSON.stringify(w.days.map(d => d.weekday)) !== firstWeekdays) add({ week: w.week }, 'Week ' + w.week + ' trains on different weekdays than week 1.');
+      if (JSON.stringify(w.days.map(d => d.weekday)) !== firstWeekdays) add({ week: w.week }, 'Week ' + w.week + ' trains on different weekdays than week ' + first + '.');
       const seen = new Set();
       w.days.forEach(d => {
         if (!d.weekday) add({ week: w.week, dayId: d.dayId }, d.label + ': pick a weekday.');
@@ -748,9 +785,11 @@
       exercises: d.exercises.map(e => Object.assign(e, { id: e.id.replace(/^w\d+-/, 'w' + (week + 1) + '-') })),
     }));
     const target = { week: week + 1, label: 'Week ' + (week + 1), note: '', days };
+    const srcWeek = program.weeks[week - 1];
+    if (srcWeek && srcWeek.break) { target.break = srcWeek.break; target.note = srcWeek.note || ''; }
     const existing = next.weeks[week];
     if (existing) {
-      next.weeks[week] = Object.assign(target, { label: existing.label || target.label, note: existing.note || '' },
+      next.weeks[week] = Object.assign(target, { label: existing.label || target.label, note: target.break ? target.note : existing.note || '' },
         existing.block ? { block: existing.block } : {}, existing.deload ? { deload: true } : {});
     } else if (next.weeks.length < LIMITS.weeks) {
       const src = program.weeks[week - 1];
@@ -816,7 +855,8 @@
   function toLibrary(program, meta) {
     const m = meta || {};
     const s = stats(program);
-    const days = weekDays(program, 1).map(d => libraryDay(d, 1));
+    const first = firstTrainingWeek(program);
+    const days = weekDays(program, first).map(d => libraryDay(d, first));
     const out = {
       id: m.id || ('coach-' + slug(m.coachUsername) + '-' + slug(program.name)),
       authoredAs: SCHEMA,
@@ -835,8 +875,10 @@
       // `phase` is what the app shows above each week (and groups weeks by):
       // the block's name, "Deload", then the week's note.
       const blockName = id => ((program.blocks || []).find(b => b.id === id) || {}).name || '';
-      const phase = w => [blockName(w.block), w.deload ? 'Deload' : '', w.note || ''].filter(Boolean).join(' · ');
-      out.weeks = program.weeks.map(w => Object.assign(w.sameAs
+      const phase = w => [blockName(w.block), w.break ? 'Break: ' + BREAK_REASONS[w.break] : '', w.deload ? 'Deload' : '', w.note || ''].filter(Boolean).join(' · ');
+      out.weeks = program.weeks.map(w => Object.assign(w.break
+        ? { week: w.week, label: w.label, phase: phase(w), break: w.break, ...(w.note ? { breakNote: w.note } : {}), days: [] }
+        : w.sameAs
         ? { week: w.week, label: w.label, sameAs: w.sameAs }
         : { week: w.week, label: w.label, phase: phase(w), days: w.days.map(d => libraryDay(d, w.week)) },
       w.sameAs && phase(w) ? { phase: phase(w) } : {}, w.deload ? { deload: true } : {}));
@@ -852,7 +894,7 @@
   function toV1Days(program) {
     const days = {};
     WEEKDAYS.forEach(d => { days[d] = []; });
-    weekDays(program, 1).forEach(d => {
+    weekDays(program, firstTrainingWeek(program)).forEach(d => {
       if (!d.weekday) return;
       days[WEEKDAYS[d.weekday - 1]] = d.exercises.map(e => Object.assign(
         { name: e.name, sets: e.sets, reps: e.repsMin === null ? 10 : e.repsMin },
@@ -864,7 +906,7 @@
   }
 
   return {
-    SCHEMA, WEEKDAYS, TYPES, LIMITS, MUSCLES, DEFAULT_LANDMARKS,
+    SCHEMA, WEEKDAYS, TYPES, LIMITS, MUSCLES, DEFAULT_LANDMARKS, BREAK_REASONS, isBreak, firstTrainingWeek,
     landmarks, volumeZone, muscleSets,
     readProgram, weekDays, stats, validate, copyWeek, toLibrary, toV1Days,
     blockRuns, weeklySets, progressWeeks, mesocycleSets, repLimit,
