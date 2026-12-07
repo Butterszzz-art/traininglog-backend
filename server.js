@@ -75,6 +75,7 @@ const checkInComments = require('./src/checkInComments');
 const coachMessages = require('./src/coachMessages');
 const formChecks = require('./src/formChecks');
 const coachLibrary = require('./src/routes/coachLibrary');
+const coachNutritionPlans = require('./src/routes/coachNutritionPlans');
 const coachAutomations = require('./src/coachAutomations');
 
 const app = express();
@@ -3888,6 +3889,11 @@ function coachClientSummary(id, data, now = new Date()) {
     macroTargets: data.macroTargets || null,
     macroPlan: data.macroPlan || null,
     mealPlanSummary: data.mealPlanSummary || '',
+    // The nutrition plan this client follows (src/routes/coachNutritionPlans.js), in brief.
+    nutritionPlan: data.nutritionPlan && data.nutritionPlan.planId ? {
+      planId: data.nutritionPlan.planId, name: data.nutritionPlan.name || '', startDate: data.nutritionPlan.startDate || '',
+      weekCount: Array.isArray(data.nutritionPlan.weeks) ? data.nutritionPlan.weeks.length : 0,
+    } : null,
     hideNutritionNumbers: data.hideNutritionNumbers === true,
     latestCheckInData: data.latestCheckInJson ?? null,
     compliancePercent: data.compliancePercent ?? null,
@@ -6173,6 +6179,19 @@ app.use('/api/coach/clients/:clientUid', authenticateToken, requireCoachPlan, ch
 // ── Coach libraries: workouts and the vault (src/routes/coachLibrary.js) ─────
 app.use('/api/coach/workouts', authenticateToken, requireCoachPlan, coachVideosLimiter, videosAvailable, coachLibrary.createCoachWorkoutsRouter({
   db, sendError, sendSuccess, resolveCallerUid, sanitizeProgram: coachShare.sanitizeCoachProgram,
+}));
+// Nutrition plans (src/routes/coachNutritionPlans.js): week-by-week plans in
+// the library, with or without a client; assigning sends the client a dated
+// snapshot their Macros tab follows.
+app.use('/api/coach/nutrition-plans', authenticateToken, requireCoachPlan, coachVideosLimiter, videosAvailable, coachNutritionPlans.createCoachNutritionPlansRouter({
+  db, sendError, sendSuccess, resolveCallerUid,
+  notify: async ({ coachUsername, clientUid, roster, announce }) => {
+    const sent = await coachNotifications.notifyCoachPlan(db, {
+      coachUsername, clientUsername: roster.get('athleteDisplayName') || await usernameForUid(clientUid), fields: {}, announce,
+    });
+    return sent > 0 ? 'notified' : 'muted';
+  },
+  touch: (coachUid, clientUids) => clientProService.touch(coachUid, clientUids),
 }));
 app.use('/api/coach/groups', authenticateToken, requireCoachPlan, coachVideosLimiter, videosAvailable, coachLibrary.createCoachGroupsRouter({
   db, sendError, sendSuccess, resolveCallerUid,
