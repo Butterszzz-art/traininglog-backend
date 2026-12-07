@@ -72,6 +72,7 @@ const coachShare = require('./src/coachShare');
 const checkInPhotos = require('./src/checkInPhotos');
 const coachCheckInPhotos = require('./src/coachCheckInPhotos');
 const checkInComments = require('./src/checkInComments');
+const coachCheckInRecords = require('./src/coachCheckInRecords');
 const coachMessages = require('./src/coachMessages');
 const formChecks = require('./src/formChecks');
 const coachLibrary = require('./src/routes/coachLibrary');
@@ -6166,6 +6167,10 @@ const checkInCommentRouters = checkInComments.createRouters({
 });
 app.use('/api/client/checkins', authenticateToken, checkInCommentLimiter, commentsAvailable, checkInCommentRouters.client);
 app.use('/api/coach/clients/:clientUid', authenticateToken, requireCoachPlan, checkInCommentLimiter, commentsAvailable, checkInCommentRouters.coach);
+
+// ── Coach's private check-in records (src/coachCheckInRecords.js) ───────────
+app.use('/api/coach/clients/:clientUid', authenticateToken, requireCoachPlan, checkInCommentLimiter, commentsAvailable,
+  coachCheckInRecords.createRouter({ db, sendError, sendSuccess, resolveCallerUid }));
 
 // ── Coach ↔ client messages and check-in requests (src/coachMessages.js) ─────
 const coachMessageRouters = coachMessages.createRouters({
