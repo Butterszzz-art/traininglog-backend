@@ -72,13 +72,14 @@ async function notifyCoachNote(db, { coachUsername, clientUsername }) {
 
 // fields: what the coach changed — { currentProgram?, nutritionSummary?, trainingMode? }
 // announce (optional) says exactly what arrived, for the client's "New from
-// your coach" sheet: { kind: 'plan' | 'program', name, version?, message?, key }.
+// your coach" sheet: { kind: 'plan' | 'program' | 'meals' | 'nutrition', name, version?, message?, key }.
 // The push reads e.g. "arman published your plan: 16-week X-frame plan".
 async function notifyCoachPlan(db, { coachUsername, clientUsername, fields = {}, announce = null }) {
-  if (announce && ['plan', 'program', 'meals'].includes(announce.kind)) {
+  if (announce && ['plan', 'program', 'meals', 'nutrition'].includes(announce.kind)) {
     const name = String(announce.name || '').slice(0, 60);
     const message = String(announce.message || '').trim();
     let text = announce.kind === 'meals' ? 'sent you a meal plan'
+      : announce.kind === 'nutrition' ? `sent you a nutrition plan${name ? `: ${name}` : ''}`
       : announce.kind === 'program'
       ? `sent you a new program${name ? `: ${name}` : ''}`
       : announce.version > 1 ? `published version ${announce.version} of your plan` : `published your plan${name ? `: ${name}` : ''}`;
