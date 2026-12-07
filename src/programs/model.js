@@ -522,7 +522,7 @@
     }
     const weekdays = Array.from(new Set(weekDays(program, firstTrainingWeek(program)).map(d => d.weekday).filter(Boolean))).sort();
     const breakCount = program.weeks.filter(w => w.break).length;
-    return { weekCount, dayCount, exerciseCount, weekdays, blockCount: (program.blocks || []).length, breakCount };
+    return Object.assign({ weekCount, dayCount, exerciseCount, weekdays, blockCount: (program.blocks || []).length }, breakCount ? { breakCount } : {});
   }
 
   /**
