@@ -6238,6 +6238,11 @@ app.use('/', leaderboardRoute);
 // Idempotent — the dataset's own slug ids are used as Firestore doc ids, so
 // re-running just re-writes the same docs rather than duplicating them.
 app.post('/admin/exercises/seed', authenticateToken, async (req, res) => {
+  // Admins only: every run rewrites the whole library, so an open route would
+  // let any signed-in user run up Firestore write costs.
+  if (!planAccess.isAdmin(req.user && req.user.username)) {
+    return sendError(res, 403, 'exercises.forbidden', 'Admins only.');
+  }
   if (!firebaseEnabled) return sendError(res, 503, 'exercises.firebase_disabled', 'Firebase is not configured.');
   try {
     const seed = require('./data/exercises-seed.json');
