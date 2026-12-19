@@ -6,13 +6,17 @@
 // disagree:
 //   - a set counts when it has reps or weight and isn't marked skipped;
 //   - weights are normalised to kg (entry.unit === 'lb' converts);
-//   - volume = Σ kg × reps; sessions = distinct training days;
+//   - volume = Σ kg × reps; sessions = distinct training days; sets on a
+//     2:1 cable machine count half the stack (src/cableRatio.js, optional
+//     `factors` from the user's synced machines);
 //   - e1RM = w × (1 + reps/30) (w itself for a single), and a PR is a best
 //     e1RM this period above the best before it (needs history to compare);
 //   - weeks run Monday–Sunday.
 // Days are calendar days in Europe/Amsterdam (EU-first app), except when the
 // workout itself carries a plain YYYY-MM-DD date, which wins.
 'use strict';
+
+const { entryFactor } = require('./cableRatio');
 
 const LB_TO_KG = 0.45359237;
 const DEFAULT_TZ = 'Europe/Amsterdam';
@@ -77,7 +81,10 @@ function normalizeWorkouts(docs, tz = DEFAULT_TZ) {
   return (docs || []).map(doc => {
     const w = doc?.workout && typeof doc.workout === 'object' ? doc.workout : {};
     const day = dayKeyFor(w.date, tz) || dayKeyFor(doc?.date, tz);
-    return day ? { day, log: Array.isArray(w.log) ? w.log : [] } : null;
+    if (!day) return null;
+    const out = { day, log: Array.isArray(w.log) ? w.log : [] };
+    if (w._sessionCtx && typeof w._sessionCtx === 'object') out._sessionCtx = w._sessionCtx;
+    return out;
   }).filter(Boolean);
 }
 
@@ -93,7 +100,7 @@ function eachSet(workouts, start, end, fn) {
       const n = Math.max(reps.length, weights.length);
       if (n === 0) {
         // Legacy entries with only a set count and no per-set arrays.
-        for (let i = 0; i < num(entry.sets); i++) fn({ day: w.day, entry, unit, reps: 0, kg: 0 });
+        for (let i = 0; i < num(entry.sets); i++) fn({ day: w.day, workout: w, entry, unit, reps: 0, kg: 0 });
         continue;
       }
       for (let i = 0; i < n; i++) {
@@ -101,13 +108,13 @@ function eachSet(workouts, start, end, fn) {
         const r = num(reps[i]);
         const wt = num(weights[i]);
         if (r <= 0 && wt <= 0) continue;
-        fn({ day: w.day, entry, unit, reps: r, kg: toKg(wt, unit) });
+        fn({ day: w.day, workout: w, entry, unit, reps: r, kg: toKg(wt, unit) });
       }
     }
   }
 }
 
-function trainingTotals(workouts, start, end) {
+function trainingTotals(workouts, start, end, factors = null) {
   const days = new Set();
   const units = { kg: 0, lb: 0 };
   let sets = 0, volumeKg = 0;
@@ -117,7 +124,7 @@ function trainingTotals(workouts, start, end) {
   eachSet(workouts, start, end, s => {
     sets++;
     units[s.unit]++;
-    volumeKg += s.kg * s.reps;
+    volumeKg += s.kg * s.reps * (factors ? entryFactor(factors, s.entry, s.workout) : 1);
   });
   return { sessions: days.size, sets, volumeKg, unit: units.lb > units.kg ? 'lb' : 'kg' };
 }
@@ -190,10 +197,10 @@ function bodyweightPeriod(entries, start, end) {
  *                                    so PRs and the streak have history
  * @param {{start, end}} o.week
  */
-function buildWeeklyStats({ workouts, week }) {
-  const totals = trainingTotals(workouts, week.start, week.end);
+function buildWeeklyStats({ workouts, week, factors = null }) {
+  const totals = trainingTotals(workouts, week.start, week.end, factors);
   const prevWeek = { start: addDays(week.start, -7), end: addDays(week.start, -1) };
-  const prev = trainingTotals(workouts, prevWeek.start, prevWeek.end);
+  const prev = trainingTotals(workouts, prevWeek.start, prevWeek.end, factors);
   const lifts = topLifts(workouts, week.start, week.end);
   const prs = lifts.filter(l => l.isPR);
   return {
@@ -209,9 +216,9 @@ function buildWeeklyStats({ workouts, week }) {
   };
 }
 
-function buildMonthlyStats({ workouts, bodyweight = [], month, prevMonth }) {
-  const current = trainingTotals(workouts, month.start, month.end);
-  const previous = trainingTotals(workouts, prevMonth.start, prevMonth.end);
+function buildMonthlyStats({ workouts, bodyweight = [], month, prevMonth, factors = null }) {
+  const current = trainingTotals(workouts, month.start, month.end, factors);
+  const previous = trainingTotals(workouts, prevMonth.start, prevMonth.end, factors);
   const prs = topLifts(workouts, month.start, month.end).filter(l => l.isPR);
   const bwNow = bodyweightPeriod(bodyweight, month.start, month.end);
   const bwPrev = bodyweightPeriod(bodyweight, prevMonth.start, prevMonth.end);

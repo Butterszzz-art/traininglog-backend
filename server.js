@@ -63,6 +63,7 @@ const entitlements = createEntitlements({ db });
 const { berekenClient } = require('./src/intakeCalculations');
 const { compactWorkout, readStoredWorkout } = require('./workoutFormat');
 const { prepareImport, saveImport, isImportedWorkout } = require('./src/workoutImport');
+const { loadFactorIndex } = require('./src/cableRatio');
 const { computeSessionVolume, safeDocId, naturalDocId, syncEntryDocId, saveWorkoutWithTotals, batchSetAll, queryHistoryPage } = require('./workoutStore');
 
 // The "Last updated" date of terms.html / privacy.html in the app repo. Bump it
@@ -1781,9 +1782,9 @@ app.post('/workouts', authenticateToken, async (req, res) => {
       return sendError(res, 422, 'workouts.invalid_payload', 'date and workout are required.');
     }
 
-    const sessionVolume = computeSessionVolume(workout);
-
     const uid = await resolveFirestoreUid(username);
+    // Sets on a 2:1 cable machine count half the stack (src/cableRatio.js).
+    const sessionVolume = computeSessionVolume(workout, uid ? await loadFactorIndex(db, uid) : null);
     if (uid && isImportedWorkout({ workout })) {
       // A session brought in from another app (src/workoutImport.js), sent
       // again after an edit: saved, but kept out of the leaderboard totals,
@@ -5274,7 +5275,7 @@ app.post('/coach/workouts', authenticateToken, requireCoachPlan, async (req, res
         data: {
           date: String(date),
           title: String(title || 'Workout (logged by coach)'),
-          sessionVolume: computeSessionVolume(stamped),
+          sessionVolume: computeSessionVolume(stamped, await loadFactorIndex(db, targetUid)),
           ...storedWorkoutFields(stamped)
         }
       });
@@ -5298,10 +5299,9 @@ app.post('/coach/workouts', authenticateToken, requireCoachPlan, async (req, res
 
     // Stamp who logged it inside the workout JSON (no extra Airtable field needed)
     const stamped = { ...workout, loggedByCoach: coachUsername };
-    const sessionVolume = computeSessionVolume(stamped);
-
     // Cross-user write: resolve the CLIENT's uid, not the coach's.
     const clientUid = await resolveFirestoreUid(clientUsername);
+    const sessionVolume = computeSessionVolume(stamped, clientUid ? await loadFactorIndex(db, clientUid) : null);
     if (clientUid) {
       // Always a fresh auto id here — honouring a coach-supplied id would let
       // a coach overwrite one of the client's own workouts.

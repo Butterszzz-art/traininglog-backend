@@ -27,6 +27,7 @@
 const L = require('./emailLayout');
 const prefs = require('./emailPrefs');
 const S = require('./lifecycleStats');
+const { loadFactorIndex } = require('./cableRatio');
 const { readStoredWorkout } = require('../workoutFormat');
 
 const DEFAULT_APP_URL = L.SITE_URL;
@@ -356,6 +357,10 @@ function createFirestoreSource({ db, FieldValue, fbAuth }) {
         return { date: data.date, workout };
       });
     },
+    // Factor index for 2:1 cable machines (null when there are none).
+    async machineFactors(uid) {
+      return loadFactorIndex(db, uid);
+    },
     async bodyweight(uid) {
       const snap = await db.collection(`users/${uid}/syncItems`).where('store', '==', 'bodyweightLog').get();
       const out = [];
@@ -484,7 +489,8 @@ function createLifecycleMailer({ source, sendEmail, from, apiBase, secret, appUr
       if (!idle) {
         if (state.reengageCount) await source.updateUser(uid, { emailState: { reengageCount: 0 } });
         if (!p.weeklyRecap || !workouts.length) return 'skipped';
-        const stats = S.buildWeeklyStats({ workouts, week });
+        const factors = source.machineFactors ? await source.machineFactors(uid) : null;
+        const stats = S.buildWeeklyStats({ workouts, week, factors });
         const msg = marketingMessage(uid, 'weeklyRecap', info.email, url => renderWeeklyRecap({ name, stats, unsubscribeUrl: url, appUrl }));
         return msg ? sendOnce(uid, `weekly-${week.start}`, 'weekly_recap', msg) : 'skipped';
       }
@@ -512,7 +518,8 @@ function createLifecycleMailer({ source, sendEmail, from, apiBase, secret, appUr
     return forEachEligibleUser(p => p.monthlySummary, async ({ uid, data }, info) => {
       const workouts = S.normalizeWorkouts(await source.workoutsSince(uid, S.addDays(prevMonth.start, -HISTORY_DAYS)));
       const bodyweight = S.normalizeBodyweight(await source.bodyweight(uid));
-      const stats = S.buildMonthlyStats({ workouts, bodyweight, month, prevMonth });
+      const factors = source.machineFactors ? await source.machineFactors(uid) : null;
+      const stats = S.buildMonthlyStats({ workouts, bodyweight, month, prevMonth, factors });
       if (!stats.current.sessions && !stats.previous.sessions && !stats.bodyweight) return 'skipped';
       const name = data.username || info.displayName;
       const msg = marketingMessage(uid, 'monthlySummary', info.email, url => renderMonthlySummary({ name, stats, unsubscribeUrl: url, appUrl }));
