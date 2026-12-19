@@ -222,6 +222,14 @@ function sessionLengthSummary(workouts) {
   };
 }
 
+// Share of the stack moved: the pack marks exercises done on a 2:1 cable
+// machine with loadFactor 0.5 (app src/js/coach-data.js, entryLoadFactor).
+// Weights stay stack numbers; only tonnage / volume use it.
+function loadFactorOf(ex) {
+  const f = num(ex && ex.loadFactor);
+  return f > 0 && f < 1 ? f : 1;
+}
+
 function getTrainingSummary(input, pack) {
   if (!Array.isArray(pack.workouts)) return { result: unavailable('workouts'), trace: 'Training' };
   const weeks = clampInt(input.weeks, 1, 12, 4);
@@ -234,10 +242,13 @@ function getTrainingSummary(input, pack) {
     const i = Math.floor((now - toTime(w.date)) / (7 * DAY_MS));
     const bucket = byWeek[Math.min(Math.max(i, 0), weeks - 1)];
     bucket.sessions += 1;
-    arr(w.exercises).forEach(ex => arr(ex.sets).forEach(s => {
-      bucket.sets += 1;
-      bucket.tonnageKg += (num(s.w) || 0) * (num(s.r) || 0);
-    }));
+    arr(w.exercises).forEach(ex => {
+      const k = loadFactorOf(ex);
+      arr(ex.sets).forEach(s => {
+        bucket.sets += 1;
+        bucket.tonnageKg += (num(s.w) || 0) * (num(s.r) || 0) * k;
+      });
+    });
   });
   byWeek.forEach(b => { b.tonnageKg = Math.round(b.tonnageKg); });
 
@@ -278,14 +289,14 @@ function getExerciseHistory(input, pack) {
       return hit;
     });
     if (!hits.length) return;
-    const sets = hits.flatMap(ex => arr(ex.sets));
+    const sets = hits.flatMap(ex => arr(ex.sets).map(s => ({ ...s, k: loadFactorOf(ex) })));
     let top = null;
     let best = null;
     let volume = 0;
     sets.forEach(s => {
       const w0 = num(s.w) || 0;
       const r0 = num(s.r) || 0;
-      volume += w0 * r0;
+      volume += w0 * r0 * s.k;
       if (!top || w0 > top.w || (w0 === top.w && r0 > top.r)) top = { w: w0, r: r0 };
       const est = e1rm(w0, r0);
       if (est && (!best || est > best)) best = est;
@@ -296,6 +307,7 @@ function getExerciseHistory(input, pack) {
       topSet: top && top.w ? `${round(top.w, 2)}×${top.r}` : null,
       e1rmKg: best ? round(best) : null,
       volumeKg: Math.round(volume),
+      ...(sets.some(s => s.k < 1) ? { cable: '2:1 machine: weights are stack numbers, volume counts half' } : {}),
     });
   });
 

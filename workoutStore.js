@@ -12,6 +12,7 @@
 'use strict';
 
 const crypto = require('crypto');
+const { entryFactor } = require('./src/cableRatio');
 
 // Firestore doc ids can't contain '/', be '.'/'..', or match __.*__. Keep to a
 // conservative charset rather than trying to mirror every rule exactly.
@@ -47,22 +48,30 @@ function naturalDocId(...parts) {
 // the log screen's `log[]` entries with parallel repsArray/weightsArray
 // (same maths as the app's calculateWorkoutVolume). The `log` shape used to
 // be missed entirely, so those workouts counted as 0 on the leaderboard.
-function computeSessionVolume(workout) {
+// `factors` (src/cableRatio.js factorIndex, optional): sets on a 2:1 cable
+// machine count half the stack number, like the app's entryLoadFactor.
+function computeSessionVolume(workout, factors = null) {
   if (!workout || typeof workout !== 'object') return 0;
   const num = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
-  let pairs = [];
+  const f = entry => (factors ? entryFactor(factors, entry, workout) : 1);
+  let sets = [];
   if (Array.isArray(workout.sets)) {
-    pairs = workout.sets.map(s => [s?.weight, s?.reps]);
+    sets = workout.sets.map(s => [s?.weight, s?.reps, f({ exercise: s?.exercise || s?.name })]);
   } else if (Array.isArray(workout.exercises)) {
-    pairs = workout.exercises.flatMap(ex => (Array.isArray(ex?.sets) ? ex.sets.map(s => [s?.weight, s?.reps]) : []));
+    sets = workout.exercises.flatMap(ex => {
+      if (!Array.isArray(ex?.sets)) return [];
+      const k = f({ exercise: ex.name || ex.exercise, sessionCtx: ex.sessionCtx });
+      return ex.sets.map(s => [s?.weight, s?.reps, k]);
+    });
   } else if (Array.isArray(workout.log)) {
-    pairs = workout.log.flatMap(e => {
+    sets = workout.log.flatMap(e => {
       const reps = Array.isArray(e?.repsArray) ? e.repsArray : [];
       const weights = Array.isArray(e?.weightsArray) ? e.weightsArray : [];
-      return reps.map((r, i) => [weights[i], r]);
+      const k = e ? f(e) : 1;
+      return reps.map((r, i) => [weights[i], r, k]);
     });
   }
-  return pairs.reduce((total, [w, r]) => total + num(w) * num(r), 0);
+  return sets.reduce((total, [w, r, k]) => total + num(w) * num(r) * k, 0);
 }
 
 // Resolves with the owner's { prevTotal, nextTotal } volume, which the
