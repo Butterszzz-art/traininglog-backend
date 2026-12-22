@@ -6,13 +6,14 @@
 // strips whatever the client switched off, and the result is copied onto each
 // active coach's roster doc (coaches/{coachUid}/clients/{clientUid}).
 
-// nutrition (the food-level diary) and photos (progress photos on check-ins,
-// src/checkInPhotos.js) are opt-in: they're health data and body photos, so a
-// coach only sees them after the client switches them on. The app asks once
+// nutrition (the food-level diary), photos (progress photos on check-ins,
+// src/checkInPhotos.js) and workoutLogs (every exercise and set) are opt-in:
+// a coach only sees them after the client switches them on. The app asks once
 // while one is undecided (decidedSharing). The others keep their original
-// default (on).
-const SHARING_KEYS = ['checkIns', 'bodyweight', 'workouts', 'nutrition', 'photos'];
-const DEFAULT_SHARING = Object.freeze({ checkIns: true, bodyweight: true, workouts: true, nutrition: false, photos: false });
+// default (on); `workouts` is session counts, compliance and set totals, so
+// clients who agreed to that are asked again before a coach sees the sets.
+const SHARING_KEYS = ['checkIns', 'bodyweight', 'workouts', 'workoutLogs', 'nutrition', 'photos'];
+const DEFAULT_SHARING = Object.freeze({ checkIns: true, bodyweight: true, workouts: true, workoutLogs: false, nutrition: false, photos: false });
 
 // Fields on the coach's roster doc that come from the client's share, grouped
 // by the sharing switch that controls them. Turning a switch off deletes these.
@@ -20,9 +21,10 @@ const SHARE_FIELDS = {
   checkIns: ['checkIns', 'lastCheckInAt', 'latestCheckInJson'],
   bodyweight: ['bodyweight', 'currentBodyweight', 'weeklyWeightChangePercent'],
   workouts: ['weeklyWorkouts', 'workoutsLoggedThisWeek', 'workoutsWeekStart', 'compliancePercent', 'activeProgramName', 'activeProgramId', 'activeProgramStartDate', 'sessionTimes', 'weeklyMuscleSets'],
-  // Nothing is copied onto the roster: the coach reads the client's own
-  // synced food log at request time (src/routes/coachNutrition.js), so
+  // Nothing is copied onto the roster for these two: the coach reads the
+  // client's own workouts (src/routes/coachWorkouts.js) and synced food log at request time (src/routes/coachNutrition.js), so
   // switching it off cuts access straight away.
+  workoutLogs: [],
   nutrition: [],
   // The photos live under the client (src/checkInPhotos.js) and are deleted
   // by the sharing route; this is the roster's list of dates that have them.
@@ -34,6 +36,13 @@ const SHARE_FIELDS = {
 function photosAllowed(sharing) {
   const s = normalizeSharing(sharing);
   return s.checkIns === true && s.photos === true;
+}
+
+// The full log needs its own yes, and Workouts on: switching Workouts off
+// means the coach sees nothing about training.
+function workoutLogsAllowed(sharing) {
+  const s = normalizeSharing(sharing);
+  return s.workouts === true && s.workoutLogs === true;
 }
 
 const MAX_CHECKINS = 12;
@@ -476,6 +485,7 @@ module.exports = {
   normalizeSharing,
   decidedSharing,
   photosAllowed,
+  workoutLogsAllowed,
   mergeSharing,
   buildShareFields,
   computeClientAlerts,
