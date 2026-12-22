@@ -34,6 +34,7 @@
 //   coach    — only the owner's linked coach / clients (active link)
 //   private  — nobody but the owner; others just see the username + initials
 const express = require('express');
+const { isValidTimeZone } = require('../scheduledMessages');
 
 const VISIBILITIES = new Set(['everyone', 'coach', 'private']);
 const REPORT_REASONS = new Set(['inappropriate', 'impersonation', 'spam', 'other']);
@@ -230,10 +231,26 @@ function createProfilesRouter({
       if (containsObjectionable(update.displayName, terms) || containsObjectionable(update.bio, terms)) {
         return sendError(res, 422, 'profile.objectionable', 'That name or bio breaks our community rules. Please change it.');
       }
+      // tz: the device's IANA time zone (Intl…timeZone), sent by the app on
+      // login. Kept on users/{uid} (never in the public profile) so a coach's
+      // scheduled messages can go out at the client's local time.
+      let tz = null;
+      if ('tz' in body) {
+        if (!isValidTimeZone(body.tz)) return sendError(res, 422, 'profile.invalid_tz', 'Unknown time zone.');
+        tz = body.tz;
+      }
 
       const key = profileKey(req.user.username);
+      const uid = await callerUid(req.user);
+      if (tz && uid) await db.collection('users').doc(uid).set({ tz }, { merge: true });
+      // A tz-only update doesn't create or touch the public profile.
+      if (!Object.keys(update).length) {
+        const existing = await profiles().doc(key).get();
+        const data = existing.exists ? existing.data() : {};
+        return sendSuccess(res, 200, { profile: { ...publicShape(key, data), visibility: data.visibility || 'everyone' }, tz });
+      }
       update.username = req.user.username;
-      update.uid = await callerUid(req.user);
+      update.uid = uid;
       update.updatedAt = FieldValue.serverTimestamp();
       await profiles().doc(key).set(update, { merge: true });
 
