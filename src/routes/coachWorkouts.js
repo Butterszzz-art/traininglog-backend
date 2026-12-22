@@ -172,7 +172,9 @@ function sanitizeSession(id, storedDate, storedTitle, workout) {
 }
 
 // → { ok: true } or { ok: false, status, code, message }
-async function checkWorkoutLogAccess(db, coachUid, clientUid) {
+// `allowed` decides on the client's stored sharing switches; `denied` is the
+// 403 when it says no. Also used by coachActivity.js.
+async function checkClientAccess(db, coachUid, clientUid, allowed, denied) {
   const [rosterSnap, inviteSnap, userSnap] = await Promise.all([
     db.collection(`coaches/${coachUid}/clients`).doc(clientUid).get(),
     db.collection(`users/${clientUid}/coachInvites`).doc(coachUid).get(),
@@ -182,11 +184,12 @@ async function checkWorkoutLogAccess(db, coachUid, clientUid) {
   if (!active(rosterSnap) || !active(inviteSnap)) {
     return { ok: false, status: 404, code: 'coach.not_linked', message: 'This client is not linked to your roster.' };
   }
-  if (!workoutLogsAllowed(userSnap.exists ? userSnap.get('coachSharing') : null)) {
-    return { ok: false, status: 403, code: 'coach.workout_log_not_shared', message: 'This client hasn’t shared their full workout log with you.' };
-  }
-  return { ok: true };
+  if (!allowed(userSnap.exists ? userSnap.get('coachSharing') : null)) return { ok: false, status: 403, ...denied };
+  return { ok: true, roster: rosterSnap.data() || {} };
 }
+
+const checkWorkoutLogAccess = (db, coachUid, clientUid) => checkClientAccess(db, coachUid, clientUid, workoutLogsAllowed,
+  { code: 'coach.workout_log_not_shared', message: 'This client hasn’t shared their full workout log with you.' });
 
 async function loadWorkoutLog({ db, clientUid, now, days }) {
   const iso = ms => new Date(ms).toISOString().slice(0, 10);
@@ -231,4 +234,4 @@ function createCoachWorkoutsRouter({ db, sendError, sendSuccess, resolveCallerUi
   return router;
 }
 
-module.exports = { createCoachWorkoutsRouter, checkWorkoutLogAccess, loadWorkoutLog, sanitizeSession };
+module.exports = { createCoachWorkoutsRouter, checkClientAccess, checkWorkoutLogAccess, loadWorkoutLog, sanitizeSession };

@@ -47,6 +47,7 @@ const coachNotifications = require('./src/coachNotifications');
 const { createSyncRouter, syncDocId } = require('./src/routes/sync');
 const { createCoachNutritionRouter } = require('./src/routes/coachNutrition');
 const { createCoachWorkoutsRouter } = require('./src/routes/coachWorkouts');
+const { createCoachActivityRouter } = require('./src/routes/coachActivity');
 const { createCoachFoodsRouter, createClientCoachFoodsRouter } = require('./src/routes/coachFoods');
 const coachMeals = require('./src/routes/coachMeals');
 const { createFoodRouter } = require('./src/routes/food');
@@ -4153,7 +4154,7 @@ async function unlinkCoachClient(coachUid, clientUid) {
 
 // GET /api/client/coach-sharing — the athlete's switches for what linked
 // coaches can see. Check-ins, bodyweight and workouts default to on; the full
-// workout log, food log (nutrition) and photos are off until the client turns
+// workout log, cardio and steps (activity), food log (nutrition) and photos are off until the client turns
 // them on.
 app.get('/api/client/coach-sharing', authenticateToken, async (req, res) => {
   if (!firebaseEnabled) return sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.');
@@ -4176,7 +4177,7 @@ async function activeCoachUidsFor(clientUid) {
 }
 
 // PUT /api/client/coach-sharing — body: { checkIns?, bodyweight?, workouts?,
-// workoutLogs?, nutrition?, photos? }.
+// workoutLogs?, activity?, nutrition?, photos? }.
 // Turning a switch off also deletes that data from every coach's copy.
 app.put('/api/client/coach-sharing', authenticateToken, async (req, res) => {
   if (!firebaseEnabled) return sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.');
@@ -6072,11 +6073,12 @@ const coachNutritionLimiter = rateLimit({
 app.use('/api/coach/nutrition', authenticateToken, requireCoachPlan, coachNutritionLimiter,
   (req, res, next) => (firebaseEnabled ? next() : sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.')),
   createCoachNutritionRouter({ db, sendError, sendSuccess, resolveCallerUid, syncDocId }));
-// A coach reading a client's full workout log (src/routes/coachWorkouts.js),
-// with the same per-request checks.
+// A coach reading a client's full workout log (src/routes/coachWorkouts.js)
+// and cardio and steps (src/routes/coachActivity.js), with the same
+// per-request checks. The Training tab asks for both at once.
 const coachWorkoutLogLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 60,
+  max: 120,
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, error: { code: 'coach.rate_limited', message: 'Too many requests. Try again shortly.' } }
@@ -6084,6 +6086,9 @@ const coachWorkoutLogLimiter = rateLimit({
 app.use('/api/coach/workout-log', authenticateToken, requireCoachPlan, coachWorkoutLogLimiter,
   (req, res, next) => (firebaseEnabled ? next() : sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.')),
   createCoachWorkoutsRouter({ db, sendError, sendSuccess, resolveCallerUid }));
+app.use('/api/coach/activity', authenticateToken, requireCoachPlan, coachWorkoutLogLimiter,
+  (req, res, next) => (firebaseEnabled ? next() : sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.')),
+  createCoachActivityRouter({ db, sendError, sendSuccess, resolveCallerUid }));
 // Food search for the food log (src/routes/food.js): USDA FoodData Central
 // with our own key plus Open Food Facts, merged and cached. Signed-in only,
 // so the USDA key's quota isn't open to the whole internet.

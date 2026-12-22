@@ -7,13 +7,14 @@
 // active coach's roster doc (coaches/{coachUid}/clients/{clientUid}).
 
 // nutrition (the food-level diary), photos (progress photos on check-ins,
-// src/checkInPhotos.js) and workoutLogs (every exercise and set) are opt-in:
+// src/checkInPhotos.js), workoutLogs (every exercise and set) and activity
+// (each cardio session and daily steps) are opt-in:
 // a coach only sees them after the client switches them on. The app asks once
 // while one is undecided (decidedSharing). The others keep their original
 // default (on); `workouts` is session counts, compliance and set totals, so
 // clients who agreed to that are asked again before a coach sees the sets.
-const SHARING_KEYS = ['checkIns', 'bodyweight', 'workouts', 'workoutLogs', 'nutrition', 'photos'];
-const DEFAULT_SHARING = Object.freeze({ checkIns: true, bodyweight: true, workouts: true, workoutLogs: false, nutrition: false, photos: false });
+const SHARING_KEYS = ['checkIns', 'bodyweight', 'workouts', 'workoutLogs', 'activity', 'nutrition', 'photos'];
+const DEFAULT_SHARING = Object.freeze({ checkIns: true, bodyweight: true, workouts: true, workoutLogs: false, activity: false, nutrition: false, photos: false });
 
 // Fields on the coach's roster doc that come from the client's share, grouped
 // by the sharing switch that controls them. Turning a switch off deletes these.
@@ -25,6 +26,9 @@ const SHARE_FIELDS = {
   // client's own workouts (src/routes/coachWorkouts.js) and synced food log at request time (src/routes/coachNutrition.js), so
   // switching it off cuts access straight away.
   workoutLogs: [],
+  // Cardio is read from the client's synced log (src/routes/coachActivity.js).
+  // Steps only exist on the phone, so the share carries them.
+  activity: ['dailySteps', 'stepsGoal'],
   nutrition: [],
   // The photos live under the client (src/checkInPhotos.js) and are deleted
   // by the sharing route; this is the roster's list of dates that have them.
@@ -49,6 +53,7 @@ const MAX_CHECKINS = 12;
 const MAX_BODYWEIGHT = 120;
 const MAX_WEEKS = 12;
 const MAX_SESSION_TIMES = 12;
+const MAX_STEP_DAYS = 120;
 const MUSCLE_KEYS = ['chest', 'back', 'shoulders', 'traps', 'biceps', 'triceps', 'forearms', 'quads', 'hamstrings', 'glutes', 'calves', 'adductors', 'abductors', 'abs'];
 const SCORE_KEYS = ['sleep', 'energy', 'stress', 'hunger', 'digestion', 'trainingPerformance', 'cardioAdherence', 'mood', 'motivation', 'soreness'];
 
@@ -250,6 +255,15 @@ function buildShareFields(snapshot, sharing, now = new Date()) {
     fields.weeklyMuscleSets = sanitizeMuscleSets(w.muscleSets);
   }
 
+  if (allow.activity && s.activity && typeof s.activity === 'object') {
+    // Merged day by day onto what the coach already has, so a new phone
+    // without the history doesn't wipe it.
+    // (An empty map would replace the coach's copy, so it isn't written.)
+    const steps = sanitizeSteps(s.activity.steps);
+    if (Object.keys(steps).length) fields.dailySteps = steps;
+    fields.stepsGoal = num(s.activity.stepsGoal, 1, 100000);
+  }
+
   return fields;
 }
 
@@ -272,6 +286,18 @@ function sanitizeSessionTimes(list) {
     .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0))
     .filter((x) => { const k = x.date + ':' + x.durationMin; if (seen.has(k)) return false; seen.add(k); return true; })
     .slice(0, MAX_SESSION_TIMES);
+}
+
+// { 'YYYY-MM-DD': steps }, newest MAX_STEP_DAYS days. A day at 0 is a day
+// without a count.
+function sanitizeSteps(value) {
+  const src = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  const out = {};
+  Object.keys(src).filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d) && isoDate(d)).sort().slice(-MAX_STEP_DAYS).forEach(d => {
+    const v = num(src[d], 1, 200000);
+    if (v !== null) out[d] = Math.round(v);
+  });
+  return out;
 }
 
 function sanitizeMuscleSets(value) {
@@ -486,6 +512,7 @@ module.exports = {
   decidedSharing,
   photosAllowed,
   workoutLogsAllowed,
+  sanitizeSteps,
   mergeSharing,
   buildShareFields,
   computeClientAlerts,
