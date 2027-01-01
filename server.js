@@ -4242,11 +4242,24 @@ app.post('/api/client/coach-share', authenticateToken, coachShareLimiter, async 
     const fields = coachShare.buildShareFields(req.body, sharing);
     const payload = { ...fields, sharing, lastSharedAt: new Date().toISOString().slice(0, 10), sharedAt: FieldValue.serverTimestamp() };
 
+    const rosterRefs = coachUids.map(coachUid => db.collection(`coaches/${coachUid}/clients`).doc(uid));
+    // Coaches hear about a check-in the first time it reaches them.
+    const before = await Promise.all(rosterRefs.map(ref => ref.get()));
+    const newCheckIns = before.map(snap => coachShare.newCheckInDate(snap.exists ? snap.data() : null, fields));
+
     const batch = db.batch();
-    for (const coachUid of coachUids) {
-      batch.set(db.collection(`coaches/${coachUid}/clients`).doc(uid), payload, { merge: true });
-    }
+    rosterRefs.forEach((ref, i) => {
+      batch.set(ref, newCheckIns[i] ? { ...payload, lastCheckInNotifiedDate: newCheckIns[i] } : payload, { merge: true });
+    });
     await batch.commit();
+    await Promise.all(coachUids.map(async (coachUid, i) => {
+      if (!newCheckIns[i]) return;
+      try {
+        await coachNotifications.notifyCheckInSent(db, {
+          coachUsername: await usernameForUid(coachUid), clientUsername: req.user.username, clientUid: uid, date: newCheckIns[i],
+        });
+      } catch (err) { console.error('[coach-share] check-in notification failed:', err.message); }
+    }));
     return sendSuccess(res, 200, { coaches: coachUids.length, sharing });
   } catch (err) {
     console.error('POST /api/client/coach-share failed:', err);
@@ -6184,6 +6197,7 @@ const checkInCommentRouters = checkInComments.createRouters({
   photoPose: (clientUid, date, i) => checkInPhotos.readPose(db, clientUid, date, i),
   notifyComment: args => coachNotifications.notifyCheckInComment(db, args),
   notifyReply: args => coachNotifications.notifyCheckInReply(db, args),
+  notifyReviewed: args => coachNotifications.notifyCheckInReviewed(db, args),
 });
 app.use('/api/client/checkins', authenticateToken, checkInCommentLimiter, commentsAvailable, checkInCommentRouters.client);
 app.use('/api/coach/clients/:clientUid', authenticateToken, requireCoachPlan, checkInCommentLimiter, commentsAvailable, checkInCommentRouters.coach);

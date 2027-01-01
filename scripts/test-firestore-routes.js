@@ -625,6 +625,12 @@ setTimeout(() => {
     const cdoc = store['coaches/uidABC123/clients'].uidClient456;
     check('share -> copied onto the coach doc', r.status === 200 && r.body?.coaches === 1 && cdoc.lastCheckInAt === today && cdoc.currentBodyweight === 80.5 && cdoc.compliancePercent === 50);
 
+    const checkInNotes = () => Object.values(store.notifications || {}).filter(n => n.type === 'client_checkin');
+    check('a new check-in notifies the coach', checkInNotes().length === 1 && checkInNotes()[0].to === 'migrateduser' && checkInNotes()[0].data?.date === today && checkInNotes()[0].count === 1);
+    await req('POST', '/api/client/coach-share', tokClient, { ...snapshot, checkIns: [{ ...snapshot.checkIns[0], energy: 8 }] });
+    check('sharing the same check-in again does not', checkInNotes().length === 1 && checkInNotes()[0].count === 1);
+    await req('POST', '/api/client/coach-share', tokClient, snapshot);
+
     r = await req('GET', '/api/coach/clients', tokCoach);
     const activeRow = r.body?.clients?.find(c => c.id === 'uidClient456');
     check('roster computes alerts from shared data (50% -> action)', activeRow?.alertStatus === 'action' && activeRow?.alerts?.some(a => a.id === 'low_compliance'));

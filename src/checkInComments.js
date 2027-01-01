@@ -16,7 +16,8 @@
 //           POST /api/client/checkins/:date/comments      { text, coachUid? }
 //   coach   GET  /api/coach/clients/:clientUid/checkins/:date/comments
 //           POST /api/coach/clients/:clientUid/checkins/:date/comments  { text, photoIndex? }
-//           POST /api/coach/clients/:clientUid/checkins/:date/reviewed  roster.reviewedCheckInDate
+//           POST /api/coach/clients/:clientUid/checkins/:date/reviewed  roster.reviewedCheckInDate(s)
+// The client sees which check-ins were reviewed (GET .../comments → reviewedDates).
 // Comments are deleted when the coach ↔ client link ends and with either account.
 'use strict';
 
@@ -72,6 +73,12 @@ function withDate(list, date, cap = 24) {
 }
 const withoutDate = (list, date) => (Array.isArray(list) ? list : []).filter(d => d !== date);
 
+// Every date the coach marked reviewed. Reviews from before the list existed
+// only left the newest date.
+function reviewedDatesOf(d) {
+  return withDate(d && d.reviewedCheckInDates, isoDate(d && d.reviewedCheckInDate));
+}
+
 // ── Firestore ────────────────────────────────────────────────────────────────
 
 async function listComments(db, { clientUid, coachUids, checkInDate }) {
@@ -123,7 +130,7 @@ function createRouters({
   photosFor = async () => ({ allowed: false, index: {} }),
   photoPose = async () => '',
   usernameForUid = async () => '',
-  notifyComment = async () => {}, notifyReply = async () => {},
+  notifyComment = async () => {}, notifyReply = async () => {}, notifyReviewed = async () => {},
   now = () => new Date(),
 }) {
   const roster = (coachUid, clientUid) => db.collection(`coaches/${coachUid}/clients`).doc(clientUid);
@@ -154,12 +161,14 @@ function createRouters({
       const uid = await callerUid(req, res);
       if (!uid) return;
       const coaches = await activeCoaches(uid);
-      if (!coaches.length) return sendSuccess(res, 200, { comments: [], coaches, photoDates: [] });
-      const [comments, photos] = await Promise.all([
+      if (!coaches.length) return sendSuccess(res, 200, { comments: [], coaches, photoDates: [], reviewedDates: [] });
+      const [comments, photos, rosters] = await Promise.all([
         listComments(db, { clientUid: uid, coachUids: coaches.map(c => c.uid) }),
         photosFor(uid),
+        Promise.all(coaches.map(c => roster(c.uid, uid).get())),
       ]);
-      return sendSuccess(res, 200, { comments, coaches, photoDates: photos.allowed ? Object.keys(photos.index).sort().reverse() : [] });
+      const reviewedDates = [...new Set(rosters.flatMap(s => (s.exists ? reviewedDatesOf(s.data()) : [])))].sort().reverse();
+      return sendSuccess(res, 200, { comments, coaches, photoDates: photos.allowed ? Object.keys(photos.index).sort().reverse() : [], reviewedDates });
     } catch (err) { return fail(res, 'GET /api/client/checkins/comments', err, 'Could not load the comments.'); }
   });
 
@@ -268,7 +277,14 @@ function createRouters({
       if (!date) return;
       const prev = isoDate(l.snap.get('reviewedCheckInDate'));
       const reviewedCheckInDate = prev && prev > date ? prev : date;
-      await l.ref.set({ reviewedCheckInDate }, { merge: true });
+      const reviewed = reviewedDatesOf(l.snap.data());
+      await l.ref.set({ reviewedCheckInDate, reviewedCheckInDates: withDate(reviewed, date) }, { merge: true });
+      // Once per check-in, and not when they already got a comment on it.
+      if (!reviewed.includes(date) && !(l.snap.get('coachCommentDates') || []).includes(date)) {
+        await notifyReviewed({
+          coachUsername: req.user.username, clientUsername: l.snap.get('athleteDisplayName') || await usernameForUid(l.clientUid), date,
+        });
+      }
       return sendSuccess(res, 200, { reviewedCheckInDate });
     } catch (err) { return fail(res, 'POST /api/coach/clients/:id/checkins/:date/reviewed', err, 'Could not mark it reviewed.'); }
   });

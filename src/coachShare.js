@@ -50,6 +50,8 @@ function workoutLogsAllowed(sharing) {
 }
 
 const MAX_CHECKINS = 12;
+const MISSED_CHECKIN_GRACE_DAYS = 3;
+const NEW_CHECKIN_MAX_AGE_DAYS = 7;
 const MAX_BODYWEIGHT = 120;
 const MAX_WEEKS = 12;
 const MAX_SESSION_TIMES = 12;
@@ -355,6 +357,32 @@ function daysBetween(fromIso, now) {
   return Math.floor((today - t) / 86400000);
 }
 
+// YYYY-MM-DD of a Firestore Timestamp, Date or ISO string; null otherwise.
+function dayOf(ts) {
+  const d = ts && typeof ts.toDate === 'function' ? ts.toDate()
+    : ts && typeof ts._seconds === 'number' ? new Date(ts._seconds * 1000)
+      : ts instanceof Date || typeof ts === 'string' ? new Date(ts) : null;
+  return d && !Number.isNaN(d.getTime()) ? d.toISOString().slice(0, 10) : null;
+}
+
+// The date of a check-in this share brings that the coach hasn't been told
+// about, or null. `roster` is the coach's copy before the share, `fields` what
+// buildShareFields returned. Every share resends the last 12 check-ins, so only
+// a date newer than the last one seen counts: editing a check-in, a new phone
+// or switching sharing off and on says nothing new. Old ones synced late (over
+// a week) and ones from before the client joined stay quiet too.
+function newCheckInDate(roster, fields, now = new Date()) {
+  const date = isoDate(fields && fields.lastCheckInAt);
+  if (!date) return null;
+  const r = roster && typeof roster === 'object' ? roster : {};
+  const age = daysBetween(date, now);
+  if (age > NEW_CHECKIN_MAX_AGE_DAYS || age < -1) return null; // -1: the client's day can be ahead of UTC
+  const known = [isoDate(r.lastCheckInNotifiedDate), isoDate(String(r.lastCheckInAt || '').slice(0, 10))].filter(Boolean).sort().pop();
+  if (known) return date > known ? date : null;
+  const linkedOn = dayOf(r.acceptedAt);
+  return linkedOn && date < linkedOn ? null : date;
+}
+
 // Explainable roster alerts, computed at read time so "days since check-in"
 // stays current. Only uses data the client actually shared: a missing field
 // never raises an alert (the old app treated missing compliance as 0% and
@@ -364,10 +392,24 @@ function computeClientAlerts(doc, now = new Date()) {
   const alerts = [];
   if (d.status && d.status !== 'active') return { alerts, alertStatus: 'ok' };
 
+  // Check-ins are judged against the frequency the coach set for this client
+  // (7 days unless changed): due once it has passed, missed 3 days later.
+  // Daily clients get until the day after, so they aren't flagged every morning.
+  const every = (sanitizeCheckInSettings(d.checkInSettings) || { everyDays: 7 }).everyDays;
+  const dueAfter = Math.max(every, 2);
+  const missedAfter = every + MISSED_CHECKIN_GRACE_DAYS;
   if (d.lastCheckInAt) {
     const days = daysBetween(d.lastCheckInAt, now);
-    if (days !== null && days >= 10) alerts.push({ id: 'missed_checkin', severity: 'action', label: 'Missed check-in', reason: `${days} days since last check-in` });
-    else if (days !== null && days >= 7) alerts.push({ id: 'missed_checkin', severity: 'watch', label: 'Check-in due', reason: `${days} days since last check-in` });
+    const reason = `${days} days since last check-in`;
+    if (days !== null && days >= missedAfter) alerts.push({ id: 'missed_checkin', severity: 'action', label: 'Missed check-in', reason });
+    else if (days !== null && days >= dueAfter) alerts.push({ id: 'missed_checkin', severity: 'watch', label: 'Check-in due', reason });
+  } else if (normalizeSharing(d.sharing).checkIns) {
+    // Linked, sharing check-ins, and none has ever arrived.
+    const linkedOn = dayOf(d.acceptedAt);
+    const days = linkedOn ? daysBetween(linkedOn, now) : null;
+    if (days !== null && days >= dueAfter) {
+      alerts.push({ id: 'missed_checkin', severity: days >= missedAfter ? 'action' : 'watch', label: 'No check-in yet', reason: `None shared, linked ${days} days ago` });
+    }
   }
 
   const compliance = Number(d.compliancePercent);
@@ -516,6 +558,7 @@ module.exports = {
   mergeSharing,
   buildShareFields,
   computeClientAlerts,
+  newCheckInDate,
   sanitizeSessionTimes,
   sanitizeMuscleSets,
   sessionLengthSummary,
