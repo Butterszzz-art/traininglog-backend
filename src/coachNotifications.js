@@ -133,6 +133,27 @@ async function notifyCheckInComment(db, { coachUsername, clientUsername, date, o
   });
 }
 
+// A new check-in reached the coach (POST /api/client/coach-share). The scores
+// and notes stay out of the notification.
+async function notifyCheckInSent(db, { coachUsername, clientUsername, clientUid, date }) {
+  const day = String(date || '').slice(0, 10);
+  return notify(db, {
+    to: coachUsername, type: 'client_checkin', actor: clientUsername, actorName: clientUsername,
+    text: 'checked in', data: { client: clientUsername, clientUid: String(clientUid || ''), date: day },
+    collapseKey: `client_checkin__${profileKey(clientUsername)}__${day}`,
+  });
+}
+
+// The coach marked a check-in reviewed without commenting on it.
+async function notifyCheckInReviewed(db, { coachUsername, clientUsername, date }) {
+  const day = String(date || '').slice(0, 10);
+  return notify(db, {
+    to: clientUsername, type: 'coach_checkin_reviewed', actor: coachUsername, actorName: coachUsername,
+    text: 'reviewed your check-in', data: { coach: coachUsername, date: day },
+    collapseKey: `coach_checkin_reviewed__${profileKey(coachUsername)}__${day}`,
+  });
+}
+
 // The client replied under a check-in; the coach is told.
 async function notifyCheckInReply(db, { coachUsername, clientUsername, clientUid, date }) {
   const day = String(date || '').slice(0, 10);
@@ -190,4 +211,4 @@ async function notifyCoachResource(db, { coachUsername, clientUsernames, title }
   });
 }
 
-module.exports = { notifyCoachResource, notifyFormCheckSent, notifyFormCheckReviewed, notifyClientMessage, notifyCheckInRequest, notifyCheckInComment, notifyCheckInReply, notifyCoachInvite, coachInviteAccepted, coachInviteWithdrawn, coachLeftByClient, notifyCoachNote, notifyCoachPlan, notifyCoachVideo };
+module.exports = { notifyCheckInSent, notifyCheckInReviewed, notifyCoachResource, notifyFormCheckSent, notifyFormCheckReviewed, notifyClientMessage, notifyCheckInRequest, notifyCheckInComment, notifyCheckInReply, notifyCoachInvite, coachInviteAccepted, coachInviteWithdrawn, coachLeftByClient, notifyCoachNote, notifyCoachPlan, notifyCoachVideo };

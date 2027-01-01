@@ -6,13 +6,15 @@
 // strips whatever the client switched off, and the result is copied onto each
 // active coach's roster doc (coaches/{coachUid}/clients/{clientUid}).
 
-// nutrition (the food-level diary) and photos (progress photos on check-ins,
-// src/checkInPhotos.js) are opt-in: they're health data and body photos, so a
-// coach only sees them after the client switches them on. The app asks once
+// nutrition (the food-level diary), photos (progress photos on check-ins,
+// src/checkInPhotos.js), workoutLogs (every exercise and set) and activity
+// (each cardio session and daily steps) are opt-in:
+// a coach only sees them after the client switches them on. The app asks once
 // while one is undecided (decidedSharing). The others keep their original
-// default (on).
-const SHARING_KEYS = ['checkIns', 'bodyweight', 'workouts', 'nutrition', 'photos'];
-const DEFAULT_SHARING = Object.freeze({ checkIns: true, bodyweight: true, workouts: true, nutrition: false, photos: false });
+// default (on); `workouts` is session counts, compliance and set totals, so
+// clients who agreed to that are asked again before a coach sees the sets.
+const SHARING_KEYS = ['checkIns', 'bodyweight', 'workouts', 'workoutLogs', 'activity', 'nutrition', 'photos'];
+const DEFAULT_SHARING = Object.freeze({ checkIns: true, bodyweight: true, workouts: true, workoutLogs: false, activity: false, nutrition: false, photos: false });
 
 // Fields on the coach's roster doc that come from the client's share, grouped
 // by the sharing switch that controls them. Turning a switch off deletes these.
@@ -20,9 +22,13 @@ const SHARE_FIELDS = {
   checkIns: ['checkIns', 'lastCheckInAt', 'latestCheckInJson'],
   bodyweight: ['bodyweight', 'currentBodyweight', 'weeklyWeightChangePercent'],
   workouts: ['weeklyWorkouts', 'workoutsLoggedThisWeek', 'workoutsWeekStart', 'compliancePercent', 'activeProgramName', 'activeProgramId', 'activeProgramStartDate', 'sessionTimes', 'weeklyMuscleSets'],
-  // Nothing is copied onto the roster: the coach reads the client's own
-  // synced food log at request time (src/routes/coachNutrition.js), so
+  // Nothing is copied onto the roster for these two: the coach reads the
+  // client's own workouts (src/routes/coachWorkouts.js) and synced food log at request time (src/routes/coachNutrition.js), so
   // switching it off cuts access straight away.
+  workoutLogs: [],
+  // Cardio is read from the client's synced log (src/routes/coachActivity.js).
+  // Steps only exist on the phone, so the share carries them.
+  activity: ['dailySteps', 'stepsGoal'],
   nutrition: [],
   // The photos live under the client (src/checkInPhotos.js) and are deleted
   // by the sharing route; this is the roster's list of dates that have them.
@@ -36,10 +42,20 @@ function photosAllowed(sharing) {
   return s.checkIns === true && s.photos === true;
 }
 
+// The full log needs its own yes, and Workouts on: switching Workouts off
+// means the coach sees nothing about training.
+function workoutLogsAllowed(sharing) {
+  const s = normalizeSharing(sharing);
+  return s.workouts === true && s.workoutLogs === true;
+}
+
 const MAX_CHECKINS = 12;
+const MISSED_CHECKIN_GRACE_DAYS = 3;
+const NEW_CHECKIN_MAX_AGE_DAYS = 7;
 const MAX_BODYWEIGHT = 120;
 const MAX_WEEKS = 12;
 const MAX_SESSION_TIMES = 12;
+const MAX_STEP_DAYS = 120;
 const MUSCLE_KEYS = ['chest', 'back', 'shoulders', 'traps', 'biceps', 'triceps', 'forearms', 'quads', 'hamstrings', 'glutes', 'calves', 'adductors', 'abductors', 'abs'];
 const SCORE_KEYS = ['sleep', 'energy', 'stress', 'hunger', 'digestion', 'trainingPerformance', 'cardioAdherence', 'mood', 'motivation', 'soreness'];
 
@@ -241,6 +257,15 @@ function buildShareFields(snapshot, sharing, now = new Date()) {
     fields.weeklyMuscleSets = sanitizeMuscleSets(w.muscleSets);
   }
 
+  if (allow.activity && s.activity && typeof s.activity === 'object') {
+    // Merged day by day onto what the coach already has, so a new phone
+    // without the history doesn't wipe it.
+    // (An empty map would replace the coach's copy, so it isn't written.)
+    const steps = sanitizeSteps(s.activity.steps);
+    if (Object.keys(steps).length) fields.dailySteps = steps;
+    fields.stepsGoal = num(s.activity.stepsGoal, 1, 100000);
+  }
+
   return fields;
 }
 
@@ -263,6 +288,18 @@ function sanitizeSessionTimes(list) {
     .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0))
     .filter((x) => { const k = x.date + ':' + x.durationMin; if (seen.has(k)) return false; seen.add(k); return true; })
     .slice(0, MAX_SESSION_TIMES);
+}
+
+// { 'YYYY-MM-DD': steps }, newest MAX_STEP_DAYS days. A day at 0 is a day
+// without a count.
+function sanitizeSteps(value) {
+  const src = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  const out = {};
+  Object.keys(src).filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d) && isoDate(d)).sort().slice(-MAX_STEP_DAYS).forEach(d => {
+    const v = num(src[d], 1, 200000);
+    if (v !== null) out[d] = Math.round(v);
+  });
+  return out;
 }
 
 function sanitizeMuscleSets(value) {
@@ -320,6 +357,32 @@ function daysBetween(fromIso, now) {
   return Math.floor((today - t) / 86400000);
 }
 
+// YYYY-MM-DD of a Firestore Timestamp, Date or ISO string; null otherwise.
+function dayOf(ts) {
+  const d = ts && typeof ts.toDate === 'function' ? ts.toDate()
+    : ts && typeof ts._seconds === 'number' ? new Date(ts._seconds * 1000)
+      : ts instanceof Date || typeof ts === 'string' ? new Date(ts) : null;
+  return d && !Number.isNaN(d.getTime()) ? d.toISOString().slice(0, 10) : null;
+}
+
+// The date of a check-in this share brings that the coach hasn't been told
+// about, or null. `roster` is the coach's copy before the share, `fields` what
+// buildShareFields returned. Every share resends the last 12 check-ins, so only
+// a date newer than the last one seen counts: editing a check-in, a new phone
+// or switching sharing off and on says nothing new. Old ones synced late (over
+// a week) and ones from before the client joined stay quiet too.
+function newCheckInDate(roster, fields, now = new Date()) {
+  const date = isoDate(fields && fields.lastCheckInAt);
+  if (!date) return null;
+  const r = roster && typeof roster === 'object' ? roster : {};
+  const age = daysBetween(date, now);
+  if (age > NEW_CHECKIN_MAX_AGE_DAYS || age < -1) return null; // -1: the client's day can be ahead of UTC
+  const known = [isoDate(r.lastCheckInNotifiedDate), isoDate(String(r.lastCheckInAt || '').slice(0, 10))].filter(Boolean).sort().pop();
+  if (known) return date > known ? date : null;
+  const linkedOn = dayOf(r.acceptedAt);
+  return linkedOn && date < linkedOn ? null : date;
+}
+
 // Explainable roster alerts, computed at read time so "days since check-in"
 // stays current. Only uses data the client actually shared: a missing field
 // never raises an alert (the old app treated missing compliance as 0% and
@@ -329,10 +392,24 @@ function computeClientAlerts(doc, now = new Date()) {
   const alerts = [];
   if (d.status && d.status !== 'active') return { alerts, alertStatus: 'ok' };
 
+  // Check-ins are judged against the frequency the coach set for this client
+  // (7 days unless changed): due once it has passed, missed 3 days later.
+  // Daily clients get until the day after, so they aren't flagged every morning.
+  const every = (sanitizeCheckInSettings(d.checkInSettings) || { everyDays: 7 }).everyDays;
+  const dueAfter = Math.max(every, 2);
+  const missedAfter = every + MISSED_CHECKIN_GRACE_DAYS;
   if (d.lastCheckInAt) {
     const days = daysBetween(d.lastCheckInAt, now);
-    if (days !== null && days >= 10) alerts.push({ id: 'missed_checkin', severity: 'action', label: 'Missed check-in', reason: `${days} days since last check-in` });
-    else if (days !== null && days >= 7) alerts.push({ id: 'missed_checkin', severity: 'watch', label: 'Check-in due', reason: `${days} days since last check-in` });
+    const reason = `${days} days since last check-in`;
+    if (days !== null && days >= missedAfter) alerts.push({ id: 'missed_checkin', severity: 'action', label: 'Missed check-in', reason });
+    else if (days !== null && days >= dueAfter) alerts.push({ id: 'missed_checkin', severity: 'watch', label: 'Check-in due', reason });
+  } else if (normalizeSharing(d.sharing).checkIns) {
+    // Linked, sharing check-ins, and none has ever arrived.
+    const linkedOn = dayOf(d.acceptedAt);
+    const days = linkedOn ? daysBetween(linkedOn, now) : null;
+    if (days !== null && days >= dueAfter) {
+      alerts.push({ id: 'missed_checkin', severity: days >= missedAfter ? 'action' : 'watch', label: 'No check-in yet', reason: `None shared, linked ${days} days ago` });
+    }
   }
 
   const compliance = Number(d.compliancePercent);
@@ -476,9 +553,12 @@ module.exports = {
   normalizeSharing,
   decidedSharing,
   photosAllowed,
+  workoutLogsAllowed,
+  sanitizeSteps,
   mergeSharing,
   buildShareFields,
   computeClientAlerts,
+  newCheckInDate,
   sanitizeSessionTimes,
   sanitizeMuscleSets,
   sessionLengthSummary,

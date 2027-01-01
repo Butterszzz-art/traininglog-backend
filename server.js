@@ -46,6 +46,8 @@ const { createNotificationsRouter, notifyVolumePasses, deleteNotifications } = r
 const coachNotifications = require('./src/coachNotifications');
 const { createSyncRouter, syncDocId } = require('./src/routes/sync');
 const { createCoachNutritionRouter } = require('./src/routes/coachNutrition');
+const { createCoachWorkoutsRouter } = require('./src/routes/coachWorkouts');
+const { createCoachActivityRouter } = require('./src/routes/coachActivity');
 const { createCoachFoodsRouter, createClientCoachFoodsRouter } = require('./src/routes/coachFoods');
 const coachMeals = require('./src/routes/coachMeals');
 const { createFoodRouter } = require('./src/routes/food');
@@ -4152,8 +4154,9 @@ async function unlinkCoachClient(coachUid, clientUid) {
 }
 
 // GET /api/client/coach-sharing — the athlete's switches for what linked
-// coaches can see. Check-ins, bodyweight and workouts default to on; the
-// food log (nutrition) is off until the client turns it on.
+// coaches can see. Check-ins, bodyweight and workouts default to on; the full
+// workout log, cardio and steps (activity), food log (nutrition) and photos are off until the client turns
+// them on.
 app.get('/api/client/coach-sharing', authenticateToken, async (req, res) => {
   if (!firebaseEnabled) return sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.');
   try {
@@ -4174,7 +4177,8 @@ async function activeCoachUidsFor(clientUid) {
   return snap.docs.map(d => d.id);
 }
 
-// PUT /api/client/coach-sharing — body: { checkIns?, bodyweight?, workouts?, nutrition? }
+// PUT /api/client/coach-sharing — body: { checkIns?, bodyweight?, workouts?,
+// workoutLogs?, activity?, nutrition?, photos? }.
 // Turning a switch off also deletes that data from every coach's copy.
 app.put('/api/client/coach-sharing', authenticateToken, async (req, res) => {
   if (!firebaseEnabled) return sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.');
@@ -4239,11 +4243,24 @@ app.post('/api/client/coach-share', authenticateToken, coachShareLimiter, async 
     const fields = coachShare.buildShareFields(req.body, sharing);
     const payload = { ...fields, sharing, lastSharedAt: new Date().toISOString().slice(0, 10), sharedAt: FieldValue.serverTimestamp() };
 
+    const rosterRefs = coachUids.map(coachUid => db.collection(`coaches/${coachUid}/clients`).doc(uid));
+    // Coaches hear about a check-in the first time it reaches them.
+    const before = await Promise.all(rosterRefs.map(ref => ref.get()));
+    const newCheckIns = before.map(snap => coachShare.newCheckInDate(snap.exists ? snap.data() : null, fields));
+
     const batch = db.batch();
-    for (const coachUid of coachUids) {
-      batch.set(db.collection(`coaches/${coachUid}/clients`).doc(uid), payload, { merge: true });
-    }
+    rosterRefs.forEach((ref, i) => {
+      batch.set(ref, newCheckIns[i] ? { ...payload, lastCheckInNotifiedDate: newCheckIns[i] } : payload, { merge: true });
+    });
     await batch.commit();
+    await Promise.all(coachUids.map(async (coachUid, i) => {
+      if (!newCheckIns[i]) return;
+      try {
+        await coachNotifications.notifyCheckInSent(db, {
+          coachUsername: await usernameForUid(coachUid), clientUsername: req.user.username, clientUid: uid, date: newCheckIns[i],
+        });
+      } catch (err) { console.error('[coach-share] check-in notification failed:', err.message); }
+    }));
     return sendSuccess(res, 200, { coaches: coachUids.length, sharing });
   } catch (err) {
     console.error('POST /api/client/coach-share failed:', err);
@@ -6083,6 +6100,22 @@ const coachNutritionLimiter = rateLimit({
 app.use('/api/coach/nutrition', authenticateToken, requireCoachPlan, coachNutritionLimiter,
   (req, res, next) => (firebaseEnabled ? next() : sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.')),
   createCoachNutritionRouter({ db, sendError, sendSuccess, resolveCallerUid, syncDocId }));
+// A coach reading a client's full workout log (src/routes/coachWorkouts.js)
+// and cardio and steps (src/routes/coachActivity.js), with the same
+// per-request checks. The Training tab asks for both at once.
+const coachWorkoutLogLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, error: { code: 'coach.rate_limited', message: 'Too many requests. Try again shortly.' } }
+});
+app.use('/api/coach/workout-log', authenticateToken, requireCoachPlan, coachWorkoutLogLimiter,
+  (req, res, next) => (firebaseEnabled ? next() : sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.')),
+  createCoachWorkoutsRouter({ db, sendError, sendSuccess, resolveCallerUid }));
+app.use('/api/coach/activity', authenticateToken, requireCoachPlan, coachWorkoutLogLimiter,
+  (req, res, next) => (firebaseEnabled ? next() : sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.')),
+  createCoachActivityRouter({ db, sendError, sendSuccess, resolveCallerUid }));
 // Food search for the food log (src/routes/food.js): USDA FoodData Central
 // with our own key plus Open Food Facts, merged and cached. Signed-in only,
 // so the USDA key's quota isn't open to the whole internet.
@@ -6178,6 +6211,7 @@ const checkInCommentRouters = checkInComments.createRouters({
   photoPose: (clientUid, date, i) => checkInPhotos.readPose(db, clientUid, date, i),
   notifyComment: args => coachNotifications.notifyCheckInComment(db, args),
   notifyReply: args => coachNotifications.notifyCheckInReply(db, args),
+  notifyReviewed: args => coachNotifications.notifyCheckInReviewed(db, args),
 });
 app.use('/api/client/checkins', authenticateToken, checkInCommentLimiter, commentsAvailable, checkInCommentRouters.client);
 app.use('/api/coach/clients/:clientUid', authenticateToken, requireCoachPlan, checkInCommentLimiter, commentsAvailable, checkInCommentRouters.coach);
