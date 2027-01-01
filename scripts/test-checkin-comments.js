@@ -72,6 +72,7 @@ const sendSuccess = (res, status, data = {}) => res.status(status).json({ succes
     photoPose: async (_uid, date, i) => (date === '2026-10-14' && i === 0 ? 'Front' : 'Side'),
     notifyComment: async x => { notified.push({ kind: 'comment', ...x }); },
     notifyReply: async x => { notified.push({ kind: 'reply', ...x }); },
+    notifyReviewed: async x => { notified.push({ kind: 'reviewed', ...x }); },
     now: () => new Date(Date.UTC(2026, 10, 3, 9, 0, t++)),
   });
   const app = express();
@@ -142,6 +143,21 @@ const sendSuccess = (res, status, data = {}) => res.status(status).json({ succes
     photo.allowed = true;
     r = await call('GET', '/api/client/checkins/comments', 'bob');
     check("another client gets none of them", r.status === 200 && r.body.comments.length === 0);
+
+    // Reviewed: the client sees which ones, and hears about it once.
+    const reviews = () => notified.filter(n => n.kind === 'reviewed');
+    const review = date => call('POST', `/api/coach/clients/u1/checkins/${date}/reviewed`, 'coach');
+    r = await review('2026-10-21');
+    check('marking a check-in reviewed notifies the client', r.body.reviewedCheckInDate === '2026-10-21' && reviews().length === 1 && reviews()[0].clientUsername === 'client_a' && reviews()[0].date === '2026-10-21');
+    await review('2026-10-21');
+    check('marking it again does not', reviews().length === 1);
+    r = await review('2026-10-14');
+    check('no second notification when the coach already commented; the newest date stays', reviews().length === 1 && r.body.reviewedCheckInDate === '2026-10-21');
+    r = await call('GET', '/api/client/checkins/comments', 'ana');
+    check('the client sees exactly the reviewed dates', r.body.reviewedDates.join() === '2026-10-21,2026-10-14');
+    db.docs.set('coaches/c1/clients/u1', { ...roster(), reviewedCheckInDates: undefined });
+    r = await call('GET', '/api/client/checkins/comments', 'ana');
+    check('a review from before the list existed still shows', r.body.reviewedDates.join() === '2026-10-21');
 
     // Link ends → the pair's comments go; account deletion helpers.
     db.docs.set('checkInComments/zzz_other', { coachUid: 'c2', clientUid: 'u2', checkInDate: '2026-10-14', author: 'coach', text: 'keep', createdAt: '2026-11-01T00:00:00Z' });

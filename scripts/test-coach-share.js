@@ -82,6 +82,39 @@ test('computeClientAlerts: overdue check-in, low compliance, fast weight change'
   assert.strictEqual(r.alerts[0].severity, 'action');
 });
 
+const checkInAlert = doc => cs.computeClientAlerts({ status: 'active', ...doc }, NOW).alerts.find(a => a.id === 'missed_checkin');
+const ago = n => new Date(NOW.getTime() - n * 86400000).toISOString().slice(0, 10);
+
+test('check-in alerts follow the client\'s own frequency', () => {
+  const sev = (everyDays, days) => checkInAlert({ lastCheckInAt: ago(days), checkInSettings: everyDays ? { everyDays } : undefined })?.severity;
+  assert.deepStrictEqual([6, 7, 9, 10].map(d => sev(null, d)), [undefined, 'watch', 'watch', 'action'], 'weekly by default, as before');
+  assert.deepStrictEqual([13, 14, 16, 17].map(d => sev(14, d)), [undefined, 'watch', 'watch', 'action']);
+  assert.deepStrictEqual([0, 1, 2, 3, 4].map(d => sev(1, d)), [undefined, undefined, 'watch', 'watch', 'action']);
+  assert.strictEqual(sev(99, 7), 'watch', 'an invalid frequency reads as weekly');
+});
+
+test('a linked client who never checked in is flagged, unless they don\'t share check-ins', () => {
+  const ts = iso => ({ toDate: () => new Date(iso + 'T10:00:00Z') });
+  assert.strictEqual(checkInAlert({ acceptedAt: ts(ago(6)) }), undefined);
+  assert.strictEqual(checkInAlert({ acceptedAt: ts(ago(7)) }).severity, 'watch');
+  assert.strictEqual(checkInAlert({ acceptedAt: ts(ago(30)) }).severity, 'action');
+  assert.strictEqual(checkInAlert({ acceptedAt: ts(ago(30)) }).label, 'No check-in yet');
+  assert.strictEqual(checkInAlert({ acceptedAt: ts(ago(30)), sharing: { checkIns: false } }), undefined);
+  assert.strictEqual(checkInAlert({}), undefined, 'no link date, no claim');
+});
+
+test('newCheckInDate: only a check-in the coach has not been told about', () => {
+  const d = (roster, date) => cs.newCheckInDate(roster, { lastCheckInAt: date }, NOW);
+  assert.strictEqual(d({ lastCheckInAt: ago(7) }, ago(0)), ago(0));
+  assert.strictEqual(d({ lastCheckInAt: ago(0) }, ago(0)), null, 'edited, not new');
+  assert.strictEqual(d({ lastCheckInAt: null, lastCheckInNotifiedDate: ago(0) }, ago(0)), null, 'sharing off and on again');
+  assert.strictEqual(d({ lastCheckInAt: ago(30) }, ago(8)), null, 'synced too late to be news');
+  assert.strictEqual(d({ acceptedAt: new Date(ago(1) + 'T10:00:00Z') }, ago(2)), null, 'from before they joined');
+  assert.strictEqual(d({ acceptedAt: new Date(ago(1) + 'T10:00:00Z') }, ago(0)), ago(0), 'their first');
+  assert.strictEqual(d({}, ago(-5)), null, 'far in the future');
+  assert.strictEqual(cs.newCheckInDate({}, {}, NOW), null, 'check-ins not shared');
+});
+
 test('computeClientAlerts: 0 workouts only counts for the current week', () => {
   const thisWeek = cs.weekStartOf(NOW);
   assert.strictEqual(thisWeek, '2026-09-21');
