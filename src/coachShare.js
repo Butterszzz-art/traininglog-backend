@@ -7,14 +7,15 @@
 // active coach's roster doc (coaches/{coachUid}/clients/{clientUid}).
 
 // nutrition (the food-level diary), photos (progress photos on check-ins,
-// src/checkInPhotos.js), workoutLogs (every exercise and set) and activity
+// src/checkInPhotos.js), workoutLogs (every exercise and set), workoutNotes
+// (what the client writes on an exercise and why they skipped one) and activity
 // (each cardio session and daily steps) are opt-in:
 // a coach only sees them after the client switches them on. The app asks once
 // while one is undecided (decidedSharing). The others keep their original
 // default (on); `workouts` is session counts, compliance and set totals, so
 // clients who agreed to that are asked again before a coach sees the sets.
-const SHARING_KEYS = ['checkIns', 'bodyweight', 'workouts', 'workoutLogs', 'activity', 'nutrition', 'photos'];
-const DEFAULT_SHARING = Object.freeze({ checkIns: true, bodyweight: true, workouts: true, workoutLogs: false, activity: false, nutrition: false, photos: false });
+const SHARING_KEYS = ['checkIns', 'bodyweight', 'workouts', 'workoutLogs', 'workoutNotes', 'activity', 'nutrition', 'photos'];
+const DEFAULT_SHARING = Object.freeze({ checkIns: true, bodyweight: true, workouts: true, workoutLogs: false, workoutNotes: false, activity: false, nutrition: false, photos: false });
 
 // Fields on the coach's roster doc that come from the client's share, grouped
 // by the sharing switch that controls them. Turning a switch off deletes these.
@@ -26,6 +27,7 @@ const SHARE_FIELDS = {
   // client's own workouts (src/routes/coachWorkouts.js) and synced food log at request time (src/routes/coachNutrition.js), so
   // switching it off cuts access straight away.
   workoutLogs: [],
+  workoutNotes: [], // same
   // Cardio is read from the client's synced log (src/routes/coachActivity.js).
   // Steps only exist on the phone, so the share carries them.
   activity: ['dailySteps', 'stepsGoal'],
@@ -47,6 +49,11 @@ function photosAllowed(sharing) {
 function workoutLogsAllowed(sharing) {
   const s = normalizeSharing(sharing);
   return s.workouts === true && s.workoutLogs === true;
+}
+
+// Notes and skip reasons sit on the workouts, so they need those shared too.
+function workoutNotesAllowed(sharing) {
+  return workoutLogsAllowed(sharing) && normalizeSharing(sharing).workoutNotes === true;
 }
 
 const MAX_CHECKINS = 12;
@@ -554,6 +561,7 @@ module.exports = {
   decidedSharing,
   photosAllowed,
   workoutLogsAllowed,
+  workoutNotesAllowed,
   sanitizeSteps,
   mergeSharing,
   buildShareFields,

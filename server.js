@@ -30,6 +30,7 @@ const { createStripePurchases, checkoutSessionParams } = require('./src/stripePu
 const { loadAppleIapConfig, describeAppleIapConfig } = require('./src/config/appleIap');
 const { createCoachCodes, formatCode } = require('./src/coachCode');
 const coachGuide = require('./src/coachGuide');
+const managedClientsLib = require('./src/managedClients');
 const fs = require('fs');
 const path = require('path');
 const { createModerationNotifier } = require('./src/moderationEmail');
@@ -79,6 +80,7 @@ const coachCheckInRecords = require('./src/coachCheckInRecords');
 const coachMessages = require('./src/coachMessages');
 const scheduledMessages = require('./src/scheduledMessages');
 const formChecks = require('./src/formChecks');
+const workoutComments = require('./src/workoutComments');
 const coachLibrary = require('./src/routes/coachLibrary');
 const coachNutritionPlans = require('./src/routes/coachNutritionPlans');
 const coachAutomations = require('./src/coachAutomations');
@@ -1165,6 +1167,7 @@ async function deleteFirestoreAccount(uid, username, email) {
   // As a coach, remove my invite and assignment from each client's side.
   const asCoach = await db.collection(`coaches/${uid}/clients`).get();
   for (const d of asCoach.docs) {
+    if (managedClientsLib.isManaged(d.data())) { await managedClients.remove(uid, d.id); continue; }
     await db.collection(`users/${d.id}/coachInvites`).doc(uid).delete();
     await db.collection(`users/${d.id}/coachAssignment`).doc(uid).delete();
   }
@@ -1186,6 +1189,8 @@ async function deleteFirestoreAccount(uid, username, email) {
   await coachMessages.deleteMessages(db, { coachUid: uid });
   await formChecks.deleteFormChecks(db, { clientUid: uid });
   await formChecks.deleteFormChecks(db, { coachUid: uid });
+  await workoutComments.deleteWorkoutComments(db, { clientUid: uid });
+  await workoutComments.deleteWorkoutComments(db, { coachUid: uid });
   await deleteExerciseBests(db, username);
   await deleteNotifications(db, username);
   await deleteCalendarFeed(db, username);
@@ -3912,6 +3917,8 @@ function coachClientSummary(id, data, now = new Date()) {
     photoDates: Array.isArray(data.photoDates) ? data.photoDates : [],
     coachCommentDates: Array.isArray(data.coachCommentDates) ? data.coachCommentDates : [],
     awaitingReplyDates: Array.isArray(data.awaitingReplyDates) ? data.awaitingReplyDates : [],
+    // Workouts where the client wrote last (src/workoutComments.js).
+    awaitingWorkoutReplies: workoutComments.awaiting(data.awaitingWorkoutReplies),
     // Inbox summary and the open check-in request (src/coachMessages.js).
     ...coachMessages.rosterSummary(data),
     // Check-in frequency and the coach's own questions; the newest check-in
@@ -3923,6 +3930,9 @@ function coachClientSummary(id, data, now = new Date()) {
     programSchedule: coachShare.sanitizeProgramSchedule(data.programSchedule, data.programSchedule && data.programSchedule.programId),
     activeProgramId: data.activeProgramId || '',
     activeProgramStartDate: data.activeProgramStartDate || null,
+    // Connect code of a client without an account yet, or the name the coach
+    // set them up under (src/managedClients.js).
+    ...managedClientsLib.rosterFields(data),
     reviewedCheckInDate: typeof data.reviewedCheckInDate === 'string' ? data.reviewedCheckInDate : null
   };
 }
@@ -4178,7 +4188,7 @@ async function activeCoachUidsFor(clientUid) {
 }
 
 // PUT /api/client/coach-sharing — body: { checkIns?, bodyweight?, workouts?,
-// workoutLogs?, activity?, nutrition?, photos? }.
+// workoutLogs?, workoutNotes?, activity?, nutrition?, photos? }.
 // Turning a switch off also deletes that data from every coach's copy.
 app.put('/api/client/coach-sharing', authenticateToken, async (req, res) => {
   if (!firebaseEnabled) return sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.');
@@ -4347,6 +4357,7 @@ async function endPhotoSharing(coachUid, clientUid) {
   await checkInComments.deleteComments(db, { coachUid, clientUid });
   await coachMessages.deleteMessages(db, { coachUid, clientUid });
   await formChecks.deleteFormChecks(db, { coachUid, clientUid });
+  await workoutComments.deleteWorkoutComments(db, { coachUid, clientUid });
   if (!(await activeCoachUidsFor(clientUid)).length) await checkInPhotos.deleteAllPhotos(db, clientUid);
 }
 
@@ -4405,7 +4416,7 @@ app.get('/api/coach/clients/:clientUid/checkin-photos/:date', authenticateToken,
     const coachUid = await resolveCallerUid(req.user);
     if (!coachUid) return sendError(res, 409, 'coach.not_migrated', 'Your account needs to complete migration first. Contact support.');
     const snap = await db.collection(`coaches/${coachUid}/clients`).doc(clientUid).get();
-    if (!snap.exists || (snap.get('status') || 'active') !== 'active') return sendError(res, 404, 'coach.not_linked', 'This client is not linked to your roster.');
+    if (!snap.exists || !['active', 'managed'].includes(snap.get('status') || 'active')) return sendError(res, 404, 'coach.not_linked', 'This client is not linked to your roster.');
     // The client's live switch, not the copy on the roster doc. Photos the
     // coach added themselves don't depend on it.
     res.set('Cache-Control', 'private, no-store');
@@ -4447,7 +4458,7 @@ async function coachRosterForPhotos(req, res) {
   const coachUid = await resolveCallerUid(req.user);
   if (!coachUid) { sendError(res, 409, 'coach.not_migrated', 'Your account needs to complete migration first. Contact support.'); return null; }
   const snap = await db.collection(`coaches/${coachUid}/clients`).doc(clientUid).get();
-  if (!snap.exists || (snap.get('status') || 'active') !== 'active') { sendError(res, 404, 'coach.not_linked', 'This client is not linked to your roster.'); return null; }
+  if (!snap.exists || !['active', 'managed'].includes(snap.get('status') || 'active')) { sendError(res, 404, 'coach.not_linked', 'This client is not linked to your roster.'); return null; }
   return { coachUid, clientUid, date };
 }
 
@@ -4581,6 +4592,13 @@ app.delete('/api/coach/clients/:clientUid', authenticateToken, requireCoachPlan,
     const existing = await clientDocRef.get();
     if (!existing.exists) {
       return sendError(res, 404, 'coach.not_linked', 'This client is not linked to your roster.');
+    }
+
+    // No account behind it: delete the record. Its name isn't a username, so
+    // nobody is notified.
+    if (managedClientsLib.isManaged(existing.data())) {
+      await managedClients.remove(coachUid, clientUid);
+      return sendSuccess(res, 200, { clientUid, removed: true });
     }
 
     await unlinkCoachClient(coachUid, clientUid);
@@ -4776,6 +4794,9 @@ app.post('/api/client/coach-code', authenticateToken, coachCodeRedeemLimiter, as
     if (!clientUid) return sendError(res, 409, 'coach.not_migrated', 'Your account needs to complete migration first. Contact support.');
 
     const found = await coachCodes.lookup(req.body?.code);
+    // The same field also takes a personal connect code, so app versions that
+    // only know coach codes can connect too.
+    if (!found && await managedClients.lookup(req.body?.code, clientUid)) return await connectManagedClient(req, res, clientUid);
     if (!found) return sendError(res, 404, 'coach_code.not_found', 'That code doesn’t match a coach. Check it and try again.');
     const { coachUid, code } = found;
     if (coachUid === clientUid) return sendError(res, 422, 'coach_code.own_code', 'That’s your own coach code. Share it with your clients.');
@@ -4822,6 +4843,123 @@ app.post('/api/client/coach-code', authenticateToken, coachCodeRedeemLimiter, as
   } catch (err) {
     console.error('POST /api/client/coach-code failed:', err);
     return sendError(res, 500, 'coach.server_error', 'Could not use that code. Please try again.');
+  }
+});
+
+// ── Clients set up before they have an account (src/managedClients.js) ──────
+const managedClients = managedClientsLib.createManagedClients({
+  db,
+  normalizeSharing: coachShare.normalizeSharing,
+  saveWorkout: (uid, docRef, data) => saveWorkoutWithTotals({ db, FieldValue, uid, docRef, data }),
+});
+
+// Roomier than invites: a coach may bring their whole client list over at once.
+const managedClientLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, error: { code: 'coach.rate_limited', message: 'Too many requests. Try again shortly.' } }
+});
+
+// POST /api/coach/managed-clients — body: { name, email?, leadId? }. Creates
+// a client the coach can work on right away. Everything under
+// /api/coach/clients/:clientUid takes the returned id.
+app.post('/api/coach/managed-clients', authenticateToken, requireCoachPlan, managedClientLimiter, async (req, res) => {
+  if (!firebaseEnabled) return sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.');
+  try {
+    const { fields, error } = managedClientsLib.parseClient(req.body);
+    if (error) return sendError(res, 422, 'coach.invalid_client', error);
+    const coachUid = await resolveCallerUid(req.user);
+    if (!coachUid) return sendError(res, 409, 'coach.not_migrated', 'Your account needs to complete migration first. Contact support.');
+    let leadRef = null;
+    if (req.body.leadId) {
+      const leadId = safeDocId(req.body.leadId);
+      leadRef = leadId && db.collection(`coaches/${coachUid}/leads`).doc(leadId);
+      if (!leadRef || !(await leadRef.get()).exists) return sendError(res, 404, 'coach.lead_not_found', 'This lead does not exist.');
+    }
+    const made = await managedClients.create(coachUid, req.user.username, fields, leadRef ? leadRef.id : '');
+    if (made.error) return sendError(res, 409, 'coach.too_many_managed', `You have ${managedClientsLib.MAX_MANAGED} clients without an account. Remove one first.`);
+    if (leadRef) await leadRef.set({ status: 'converted' }, { merge: true });
+    return sendSuccess(res, 201, { client: coachClientSummary(made.id, made.data) });
+  } catch (err) {
+    console.error('POST /api/coach/managed-clients failed:', err);
+    return sendError(res, 500, 'coach.server_error', 'Could not create the client.');
+  }
+});
+
+// PATCH /api/coach/managed-clients/:id — body: { name?, email? }
+// POST  /api/coach/managed-clients/:id/code — a new connect code; the old one
+// stops working. Both only until the client connects.
+function managedClientRoute(where, change) {
+  return async (req, res) => {
+    if (!firebaseEnabled) return sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.');
+    try {
+      const coachUid = await resolveCallerUid(req.user);
+      if (!coachUid) return sendError(res, 409, 'coach.not_migrated', 'Your account needs to complete migration first. Contact support.');
+      const id = String(req.params.id || '');
+      const { data, error } = await change(coachUid, id, req.body);
+      if (error) return sendError(res, 422, 'coach.invalid_client', error);
+      if (!data) return sendError(res, 404, 'coach.not_managed', 'This client already connected their account, or was removed.');
+      return sendSuccess(res, 200, { client: coachClientSummary(id, data) });
+    } catch (err) {
+      console.error(`${where} failed:`, err);
+      return sendError(res, 500, 'coach.server_error', 'Could not update the client.');
+    }
+  };
+}
+app.patch('/api/coach/managed-clients/:id', authenticateToken, requireCoachPlan, managedClientLimiter,
+  managedClientRoute('PATCH /api/coach/managed-clients/:id', async (coachUid, id, body) => {
+    const { fields, error } = managedClientsLib.parseClient(body, { partial: true });
+    if (error || !Object.keys(fields).length) return { error: error || 'Nothing to change.' };
+    return { data: await managedClients.update(coachUid, id, fields) };
+  }));
+app.post('/api/coach/managed-clients/:id/code', authenticateToken, requireCoachPlan, managedClientLimiter,
+  managedClientRoute('POST /api/coach/managed-clients/:id/code', async (coachUid, id) => ({ data: await managedClients.regenerate(coachUid, id) })));
+
+// Moves the set-up client behind req.body.code to the caller's account.
+async function connectManagedClient(req, res, clientUid) {
+  const linked = await managedClients.connect(req.body?.code, {
+    uid: clientUid, username: req.user.username, coachUsernameFor: usernameForUid,
+  });
+  if (linked.error === 'own_code') return sendError(res, 422, 'coach_code.own_code', 'That code is for your client. Send it to them.');
+  if (linked.error) return sendError(res, 404, 'coach_code.not_found', 'That code doesn’t match a coach. Check it and try again.');
+  const { coachUid, coachUsername, alreadyLinked, sharing } = linked;
+  // The link stands from here on: a failed message must not undo it.
+  if (!alreadyLinked) {
+    await coachNotifications.coachInviteAccepted(db, { coachUsername, clientUsername: req.user.username })
+      .catch(err => console.error('[connect code] notification failed:', err.message));
+    await welcomeNewClient({ coachUid, coachUsername, clientUid, clientUsername: req.user.username, via: 'connect_code' })
+      .catch(err => console.error('[connect code] welcome failed:', err.message));
+  }
+  await syncClientPro(clientUid, 'connect code used'); // Client Pro, if the coach has a seat
+  return sendSuccess(res, 200, { coachUsername, coachUid, linked: true, alreadyLinked, connected: true, sharing });
+}
+
+// GET /api/client/connect/:code — who is behind a connect code, so the app
+// can ask before linking. POST /api/client/connect { code } — links.
+app.get('/api/client/connect/:code', authenticateToken, coachCodeRedeemLimiter, async (req, res) => {
+  if (!firebaseEnabled) return sendError(res, 503, 'coach.firebase_disabled', 'Coach codes need a migrated (Firebase) account.');
+  try {
+    const clientUid = await resolveCallerUid(req.user);
+    if (!clientUid) return sendError(res, 409, 'coach.not_migrated', 'Your account needs to complete migration first. Contact support.');
+    const found = await managedClients.lookup(req.params.code, clientUid);
+    if (!found) return sendError(res, 404, 'coach_code.not_found', 'This link was already used or replaced. Ask your coach for a new one.');
+    return sendSuccess(res, 200, { coachUsername: await usernameForUid(found.coachUid), name: found.name, own: found.coachUid === clientUid });
+  } catch (err) {
+    console.error('GET /api/client/connect/:code failed:', err);
+    return sendError(res, 500, 'coach.server_error', 'Could not check that link. Please try again.');
+  }
+});
+app.post('/api/client/connect', authenticateToken, coachCodeRedeemLimiter, async (req, res) => {
+  if (!firebaseEnabled) return sendError(res, 503, 'coach.firebase_disabled', 'Coach codes need a migrated (Firebase) account.');
+  try {
+    const clientUid = await resolveCallerUid(req.user);
+    if (!clientUid) return sendError(res, 409, 'coach.not_migrated', 'Your account needs to complete migration first. Contact support.');
+    return await connectManagedClient(req, res, clientUid);
+  } catch (err) {
+    console.error('POST /api/client/connect failed:', err);
+    return sendError(res, 500, 'coach.server_error', 'Could not connect you to your coach. Please try again.');
   }
 });
 
@@ -5058,9 +5196,12 @@ async function sendCoachNote({ coachUid, clientUid, coachUsername, text }) {
   batch.set(db.collection(`users/${clientUid}/coachNotes`).doc(noteRef.id), note);
   await batch.commit();
   await coachMessages.recordCoachNote(db, { coachUid, clientUid, text });
-  await coachNotifications.notifyCoachNote(db, {
-    coachUsername: username, clientUsername: existing.get('athleteDisplayName') || await usernameForUid(clientUid),
-  });
+  // A client without an account reads it once they connect.
+  if (!managedClientsLib.isManaged(existing.data())) {
+    await coachNotifications.notifyCoachNote(db, {
+      coachUsername: username, clientUsername: existing.get('athleteDisplayName') || await usernameForUid(clientUid),
+    });
+  }
 
   await clientProService.touch(coachUid, [clientUid]); // coaching activity
   return { noteId: noteRef.id };
@@ -5287,6 +5428,22 @@ app.post('/coach/workouts', authenticateToken, requireCoachPlan, async (req, res
         db.collection(`coaches/${coachUid}/clients`).doc(targetUid).get(),
         db.collection('users').doc(targetUid).get()
       ]);
+      // A client without an account yet: kept on the set-up record and counted
+      // in their totals once they connect.
+      if (linkSnap.exists && managedClientsLib.isManaged(linkSnap.data())) {
+        const stampedSetup = { ...workout, loggedByCoach: coachUsername };
+        const setupId = safeDocId(workout.id);
+        const setupCol = db.collection(`users/${targetUid}/workouts`);
+        const setupRef = setupId ? setupCol.doc(`coach-${coachUid}-${setupId}`) : setupCol.doc();
+        await setupRef.set({
+          date: String(date),
+          title: String(title || 'Workout (logged by coach)'),
+          sessionVolume: computeSessionVolume(stampedSetup, null),
+          ...storedWorkoutFields(stampedSetup)
+        });
+        return sendSuccess(res, 200, { recordId: setupRef.id });
+      }
+
       // Pending invites don't grant write access; the users/{uid} check also
       // rules out legacy roster rows keyed by an Airtable record id.
       if (!linkSnap.exists || (linkSnap.get('status') || 'active') !== 'active' || !clientSnap.exists) {
@@ -6215,6 +6372,19 @@ const checkInCommentRouters = checkInComments.createRouters({
 });
 app.use('/api/client/checkins', authenticateToken, checkInCommentLimiter, commentsAvailable, checkInCommentRouters.client);
 app.use('/api/coach/clients/:clientUid', authenticateToken, requireCoachPlan, checkInCommentLimiter, commentsAvailable, checkInCommentRouters.coach);
+
+// ── Workout comments (src/workoutComments.js) ────────────────────────────────
+const workoutCommentRouters = workoutComments.createRouters({
+  db, sendError, sendSuccess, resolveCallerUid, usernameForUid,
+  logsAllowed: async clientUid => {
+    const snap = await db.collection('users').doc(clientUid).get();
+    return coachShare.workoutLogsAllowed(snap.exists ? snap.get('coachSharing') : null);
+  },
+  notifyComment: args => coachNotifications.notifyWorkoutComment(db, args),
+  notifyReply: args => coachNotifications.notifyWorkoutReply(db, args),
+});
+app.use('/api/client/workout-comments', authenticateToken, checkInCommentLimiter, commentsAvailable, workoutCommentRouters.client);
+app.use('/api/coach/clients/:clientUid', authenticateToken, requireCoachPlan, checkInCommentLimiter, commentsAvailable, workoutCommentRouters.coach);
 
 // ── Coach's private check-in records (src/coachCheckInRecords.js) ───────────
 app.use('/api/coach/clients/:clientUid', authenticateToken, requireCoachPlan, checkInCommentLimiter, commentsAvailable,
