@@ -77,6 +77,19 @@ exports.purgeStaleLeads = onSchedule({ schedule: 'every day 03:30', timeZone: 'E
   console.info(`[Lead retention] Deleted ${deleted} lead(s) created before ${cutoff.toISOString()}`);
 });
 
+// Every minute: coach messages scheduled for later (src/scheduledMessages.js).
+// Sent through the same function as the coach's normal Send (server.js
+// sendCoachNote), so they land in the thread and push like any other note.
+// A transaction claims each message before it is sent, so overlapping runs
+// never send one twice.
+exports.sendScheduledMessages = onSchedule({ schedule: 'every 1 minutes', secrets: [apnsKey] }, async () => {
+  if (!firebaseEnabled) return;
+  const counts = await app.locals.runScheduledMessages();
+  if (counts && (counts.sent || counts.failed || counts.stuck)) {
+    console.info(`[Scheduled messages] sent ${counts.sent}, failed ${counts.failed}, interrupted ${counts.stuck}`);
+  }
+});
+
 // Daily: coaches who switched on the check-in reminder automation
 // (src/coachAutomations.js). Clients past their check-in frequency get the
 // "asked you for a check-in" notification, once per missed check-in.

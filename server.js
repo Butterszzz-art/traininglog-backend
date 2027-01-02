@@ -78,6 +78,8 @@ const coachCheckInPhotos = require('./src/coachCheckInPhotos');
 const checkInComments = require('./src/checkInComments');
 const coachCheckInRecords = require('./src/coachCheckInRecords');
 const coachMessages = require('./src/coachMessages');
+const scheduledMessages = require('./src/scheduledMessages');
+const { createCoachNoteSender } = require('./src/coachNoteSend');
 const formChecks = require('./src/formChecks');
 const workoutComments = require('./src/workoutComments');
 const coachLibrary = require('./src/routes/coachLibrary');
@@ -5174,6 +5176,18 @@ const coachNoteLimiter = rateLimit({
   message: { success: false, error: { code: 'coach.rate_limited', message: 'Too many requests. Try again shortly.' } }
 });
 
+// The coach's normal Send and scheduled messages both go through this
+// (src/coachNoteSend.js). Throws { code: 'coach.not_linked' } when the client
+// isn't on the roster.
+const sendCoachNote = createCoachNoteSender({
+  db,
+  serverTimestamp: () => FieldValue.serverTimestamp(),
+  recordCoachNote: args => coachMessages.recordCoachNote(db, args),
+  notifyCoachNote: args => coachNotifications.notifyCoachNote(db, args),
+  usernameForUid: uid => usernameForUid(uid),
+  touch: (coachUid, clientUids) => clientProService.touch(coachUid, clientUids),
+});
+
 // POST /api/coach/clients/:clientUid/notes — body: { text }
 app.post('/api/coach/clients/:clientUid/notes', authenticateToken, requireCoachPlan, coachNoteLimiter, async (req, res) => {
   if (!firebaseEnabled) return sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.');
@@ -5188,31 +5202,12 @@ app.post('/api/coach/clients/:clientUid/notes', authenticateToken, requireCoachP
       return sendError(res, 409, 'coach.not_migrated', 'Your account needs to complete migration first. Contact support.');
     }
 
-    const clientDocRef = db.collection(`coaches/${coachUid}/clients`).doc(clientUid);
-    const existing = await clientDocRef.get();
-    if (!existing.exists) {
+    const { noteId } = await sendCoachNote({ coachUid, clientUid, coachUsername: req.user.username, text });
+    return sendSuccess(res, 201, { noteId });
+  } catch (err) {
+    if (err && err.code === 'coach.not_linked') {
       return sendError(res, 404, 'coach.not_linked', 'This client is not linked to your roster.');
     }
-
-    const now = FieldValue.serverTimestamp();
-    const noteRef = db.collection(`coaches/${coachUid}/clients/${clientUid}/notes`).doc();
-    const note = { text, from: req.user.username, coachUsername: req.user.username, createdAt: now };
-
-    const batch = db.batch();
-    batch.set(noteRef, note);
-    batch.set(db.collection(`users/${clientUid}/coachNotes`).doc(noteRef.id), note);
-    await batch.commit();
-    await coachMessages.recordCoachNote(db, { coachUid, clientUid, text });
-    // A client without an account reads it once they connect.
-    if (!managedClientsLib.isManaged(existing.data())) {
-      await coachNotifications.notifyCoachNote(db, {
-        coachUsername: req.user.username, clientUsername: existing.get('athleteDisplayName') || await usernameForUid(clientUid),
-      });
-    }
-
-    await clientProService.touch(coachUid, [clientUid]); // coaching activity
-    return sendSuccess(res, 201, { noteId: noteRef.id });
-  } catch (err) {
     console.error('POST /api/coach/clients/:clientUid/notes failed:', err);
     return sendError(res, 500, 'coach.server_error', String(err));
   }
@@ -6384,6 +6379,26 @@ const coachMessageRouters = coachMessages.createRouters({
 });
 app.use('/api/client/messages', authenticateToken, checkInCommentLimiter, commentsAvailable, coachMessageRouters.client);
 app.use('/api/coach/clients/:clientUid', authenticateToken, requireCoachPlan, checkInCommentLimiter, commentsAvailable, coachMessageRouters.coach);
+
+// ── Scheduled coach messages (src/scheduledMessages.js) ──────────────────────
+// Delivered by the every-minute job in functions-entry.js through
+// app.locals.runScheduledMessages, using the same sendCoachNote as above.
+const scheduledMessageService = scheduledMessages.createScheduledMessages({
+  db,
+  sendNote: args => sendCoachNote(args),
+});
+const scheduledMessagesAvailable = (_req, res, next) => (firebaseEnabled ? next() : sendError(res, 503, 'coach.firebase_disabled', 'Scheduled messages require a migrated (Firebase) backend.'));
+app.use('/api/coach', scheduledMessages.createRouter({
+  db, service: scheduledMessageService, sendError, sendSuccess, resolveCallerUid,
+  guard: [authenticateToken, requireCoachPlan, coachNoteLimiter, scheduledMessagesAvailable],
+  // The client's IANA zone, saved by the app through PUT /api/profiles/me.
+  clientTimeZone: async uid => {
+    const snap = await db.collection('users').doc(uid).get();
+    const tz = snap.exists ? snap.get('tz') : null;
+    return scheduledMessages.isValidTimeZone(tz) ? tz : null;
+  },
+}));
+app.locals.runScheduledMessages = () => (firebaseEnabled ? scheduledMessageService.runDue() : Promise.resolve(null));
 
 // ── Coach libraries: workouts and the vault (src/routes/coachLibrary.js) ─────
 app.use('/api/coach/workouts', authenticateToken, requireCoachPlan, coachVideosLimiter, videosAvailable, coachLibrary.createCoachWorkoutsRouter({
