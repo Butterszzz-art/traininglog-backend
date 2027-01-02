@@ -41,6 +41,8 @@ const TYPE_CATEGORY = {
   coach_checkin_comment: 'coaching',
   client_checkin_reply: 'coaching',
   client_checkin: 'coaching',
+  coach_workout_comment: 'coaching',
+  client_workout_comment: 'coaching',
   coach_checkin_reviewed: 'coaching',
   client_message: 'coaching',
   coach_checkin_request: 'coaching',

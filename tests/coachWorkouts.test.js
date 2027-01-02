@@ -172,3 +172,30 @@ test('the switch is opt-in and stays undecided until answered', () => {
   assert.deepStrictEqual(mergeSharing({ workouts: true }, { nutrition: true }), { workouts: true, nutrition: true });
   assert.strictEqual(workoutLogsAllowed(mergeSharing({}, { workoutLogs: true })), true);
 });
+
+test('exercise notes and skip reasons need their own switch; swaps come with the workout', async () => {
+  link();
+  save('w1', '2026-12-21', { title: 'Push A', metadata: { planned: true }, notes: 'SECRET', log: [
+    entry('Machine Press', [[60, 8]], { completedArray: [true], replacedFrom: 'Bench Press', coachNote: '  Felt better ', skipReason: 'pain' }),
+    entry('Dips', [[0, 10]], { skipReason: 'pain', coachNote: 'Elbow' }),
+    entry('Fly', [[10, 10]], { skipReason: '<b>x</b>' }),
+  ] });
+  share({ workoutLogs: true });
+  let { log } = (await read('coach1', 'client1')).body;
+  assert.strictEqual(log.notesShared, false);
+  assert.strictEqual(log.sessions[0].exercises[0].swappedFrom, 'Bench Press');
+  assert.ok(!/Felt|Elbow|pain|SECRET/.test(JSON.stringify(log)));
+
+  share({ workoutLogs: true, workoutNotes: true });
+  ({ log } = (await read('coach1', 'client1')).body);
+  const [press, dips, fly] = log.sessions[0].exercises;
+  assert.strictEqual(log.notesShared, true);
+  assert.strictEqual(press.note, 'Felt better');
+  assert.strictEqual(press.skipReason, undefined); // it was done after all
+  assert.deepStrictEqual([dips.note, dips.skipReason, dips.sets.length], ['Elbow', 'pain', 0]);
+  assert.strictEqual(fly.skipReason, undefined);
+  assert.ok(!JSON.stringify(log).includes('SECRET'));
+
+  share({ workouts: false, workoutLogs: true, workoutNotes: true });
+  assert.strictEqual((await read('coach1', 'client1')).status, 403);
+});
