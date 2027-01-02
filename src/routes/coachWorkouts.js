@@ -11,8 +11,10 @@
 //      switched Workouts off (coachShare.workoutLogsAllowed).
 // So unlinking or switching sharing off cuts access on the next request.
 //
-// Only the fields the review needs leave the server (sanitizeSession). Free
-// text the client wrote in a workout (notes) is left out.
+// Only the fields the review needs leave the server (sanitizeSession). What
+// the client wrote on an exercise (coachNote) and why they skipped one
+// (skipReason) are added only while they share those too
+// (coachShare.workoutNotesAllowed); any other free text is left out.
 //
 // Mounted at /api/coach/workout-log (coach plan required):
 //   GET /:clientUid?days=84
@@ -21,7 +23,7 @@
 
 const express = require('express');
 const { readStoredWorkout } = require('../../workoutFormat');
-const { workoutLogsAllowed } = require('../coachShare');
+const { workoutLogsAllowed, workoutNotesAllowed } = require('../coachShare');
 const { isManaged } = require('../managedClients');
 
 const UID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -32,6 +34,10 @@ const MAX_WORKOUTS = 300;
 const MAX_EXERCISES = 60;
 const MAX_SETS = 60;
 const RATING_KEYS = ['progressive', 'fatigue', 'missedWeightGoal', 'missedRepGoal'];
+
+// Keys set by the app (src/js/workout-coach.js).
+const SKIP_REASONS = ['pain', 'time', 'equipment', 'tired', 'other'];
+const NOTE_MAX = 300;
 
 const arr = v => (Array.isArray(v) ? v : []);
 const obj = v => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
@@ -119,7 +125,7 @@ function legacyEntries(workout) {
 }
 
 /** One stored workout as the coach sees it, or null when nothing was lifted. */
-function sanitizeSession(id, storedDate, storedTitle, workout) {
+function sanitizeSession(id, storedDate, storedTitle, workout, { notes = false } = {}) {
   if (!workout || typeof workout !== 'object') return null;
   // The workout's own date is the client's local day.
   const date = dayOf(workout.date) || dayOf(storedDate);
@@ -146,9 +152,17 @@ function sanitizeSession(id, storedDate, storedTitle, workout) {
       lifts.set(key, lift);
     }
     lift.laidOut += laidOut;
+    const swappedFrom = text(entry.replacedFrom, 120);
+    if (swappedFrom && swappedFrom.toLowerCase() !== name.toLowerCase()) lift.swappedFrom = swappedFrom;
+    if (notes) {
+      const note = text(entry.coachNote, NOTE_MAX);
+      if (note && !lift.note) lift.note = note;
+      if (SKIP_REASONS.includes(entry.skipReason)) lift.skipReason = entry.skipReason;
+    }
     lift.sets.push(...sets.slice(0, MAX_SETS - lift.sets.length));
   }
   const exercises = [...lifts.values()];
+  for (const e of exercises) if (e.sets.length) delete e.skipReason;
   if (!exercises.some(e => e.sets.length)) return null;
 
   const eff = obj(workout.efficiency);
@@ -188,13 +202,13 @@ async function checkClientAccess(db, coachUid, clientUid, allowed, denied) {
     return { ok: false, status: 404, code: 'coach.not_linked', message: 'This client is not linked to your roster.' };
   }
   if (!allowed(userSnap.exists ? userSnap.get('coachSharing') : null)) return { ok: false, status: 403, ...denied };
-  return { ok: true, roster: rosterSnap.data() || {} };
+  return { ok: true, roster: rosterSnap.data() || {}, sharing: userSnap.exists ? userSnap.get('coachSharing') : null };
 }
 
 const checkWorkoutLogAccess = (db, coachUid, clientUid) => checkClientAccess(db, coachUid, clientUid, workoutLogsAllowed,
   { code: 'coach.workout_log_not_shared', message: 'This client hasn’t shared their full workout log with you.' });
 
-async function loadWorkoutLog({ db, clientUid, now, days }) {
+async function loadWorkoutLog({ db, clientUid, now, days, notes = false }) {
   const iso = ms => new Date(ms).toISOString().slice(0, 10);
   const from = iso(now.getTime() - (days - 1) * DAY_MS);
   // A client east of UTC can already be on tomorrow's date.
@@ -204,7 +218,7 @@ async function loadWorkoutLog({ db, clientUid, now, days }) {
   const seen = new Set();
   const sessions = [];
   for (const d of snap.docs) {
-    const s = sanitizeSession(d.id, d.get('date'), d.get('title'), readStoredWorkout(d.get('workout'), d.get('workoutFormat')));
+    const s = sanitizeSession(d.id, d.get('date'), d.get('title'), readStoredWorkout(d.get('workout'), d.get('workoutFormat')), { notes });
     if (!s || s.date < from || s.date > to || seen.has(s.id)) continue;
     seen.add(s.id);
     sessions.push(s);
@@ -226,7 +240,8 @@ function createCoachWorkoutsRouter({ db, sendError, sendSuccess, resolveCallerUi
       if (!coachUid) return sendError(res, 409, 'coach.not_migrated', 'Your account needs to complete migration first. Contact support.');
       const access = await checkWorkoutLogAccess(db, coachUid, clientUid);
       if (!access.ok) return sendError(res, access.status, access.code, access.message);
-      const log = await loadWorkoutLog({ db, clientUid, now: now(), days });
+      const notes = workoutNotesAllowed(access.sharing);
+      const log = { ...await loadWorkoutLog({ db, clientUid, now: now(), days, notes }), notesShared: notes };
       return sendSuccess(res, 200, { log });
     } catch (err) {
       console.error('GET /api/coach/workout-log/:clientUid failed:', err);

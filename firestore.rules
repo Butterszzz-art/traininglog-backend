@@ -162,6 +162,10 @@ service cloud.firestore {
     match /formChecks/{formCheckId} {
       allow read, write: if false;
     }
+    // Comments under a workout (src/workoutComments.js) — server-only.
+    match /workoutComments/{commentId} {
+      allow read, write: if false;
+    }
     match /exerciseBests/{bestId} {
       allow read, write: if false;
     }
