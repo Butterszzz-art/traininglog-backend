@@ -172,20 +172,21 @@ function createRouters({
   // ── Coach (mounted at /api/coach/clients/:clientUid) ──
   const coach = express.Router({ mergeParams: true });
 
-  const linked = async (req, res) => {
+  const linked = async (req, res, { allowManaged = false } = {}) => {
     const coachUid = await callerUid(req, res);
     if (!coachUid) return null;
     const clientUid = String(req.params.clientUid || '').trim();
     if (!clientUid || clientUid.includes('/')) { sendError(res, 422, 'coach.missing_client_id', 'clientUid is required.'); return null; }
     const ref = roster(coachUid, clientUid);
     const snap = await ref.get();
-    if (!snap.exists || (snap.get('status') || 'active') !== 'active') { sendError(res, 404, 'coach.not_linked', 'This client is not linked to your roster.'); return null; }
+    const ok = ['active', ...(allowManaged ? ['managed'] : [])];
+    if (!snap.exists || !ok.includes(snap.get('status') || 'active')) { sendError(res, 404, 'coach.not_linked', 'This client is not linked to your roster.'); return null; }
     return { coachUid, clientUid, ref, snap };
   };
 
   coach.get('/messages', async (req, res) => {
     try {
-      const l = await linked(req, res);
+      const l = await linked(req, res, { allowManaged: true });
       if (!l) return;
       const messages = await listThread(db, l);
       if (rosterSummary(l.snap.data()).unreadMessages) await l.ref.set({ unreadMessages: 0 }, { merge: true });

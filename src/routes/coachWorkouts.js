@@ -22,6 +22,7 @@
 const express = require('express');
 const { readStoredWorkout } = require('../../workoutFormat');
 const { workoutLogsAllowed } = require('../coachShare');
+const { isManaged } = require('../managedClients');
 
 const UID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const DAY_MS = 86400000;
@@ -180,6 +181,8 @@ async function checkClientAccess(db, coachUid, clientUid, allowed, denied) {
     db.collection(`users/${clientUid}/coachInvites`).doc(coachUid).get(),
     db.collection('users').doc(clientUid).get(),
   ]);
+  // No account yet (src/managedClients.js): only the coach's own entries exist.
+  if (rosterSnap.exists && isManaged(rosterSnap.data())) return { ok: true, roster: rosterSnap.data() };
   const active = snap => snap.exists && snap.get('status') === 'active';
   if (!active(rosterSnap) || !active(inviteSnap)) {
     return { ok: false, status: 404, code: 'coach.not_linked', message: 'This client is not linked to your roster.' };

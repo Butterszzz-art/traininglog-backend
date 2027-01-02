@@ -79,6 +79,12 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // clientConnectCodes/{code} — one-time codes that link a client the coach
+    // set up to their own account (src/managedClients.js). Server-only.
+    match /clientConnectCodes/{code} {
+      allow read, write: if false;
+    }
+
     // exercises/{exerciseId} — greenfield shared library (not yet built).
     // Readable by any signed-in user; writes stay server-side until a
     // moderation/ownership model exists for user-submitted (isCustom) entries.
