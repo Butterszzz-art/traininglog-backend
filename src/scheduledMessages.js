@@ -341,12 +341,14 @@ function createRouter({ db, service, sendError, sendSuccess, resolveCallerUid, c
     if (!uid) { sendError(res, 409, 'coach.not_migrated', 'Your account needs to complete migration first. Contact support.'); return null; }
     return uid;
   };
-  // Same ownership rule as the coach's message thread: an active roster link.
+  // Same ownership rule as the coach's message thread: an active roster
+  // link, or a client the coach set up who has no account yet ('managed',
+  // src/managedClients.js), who reads the note once they connect.
   const linkedClient = async (req, res, coachUid) => {
     const clientUid = String(req.params.clientId || '').trim();
     if (!clientUid || clientUid.includes('/')) { sendError(res, 422, 'coach.missing_client_id', 'clientId is required.'); return null; }
     const snap = await db.collection(`coaches/${coachUid}/clients`).doc(clientUid).get();
-    if (!snap.exists || (snap.get('status') || 'active') !== 'active') {
+    if (!snap.exists || !['active', 'managed'].includes(snap.get('status') || 'active')) {
       sendError(res, 404, 'coach.not_linked', 'This client is not linked to your roster.');
       return null;
     }

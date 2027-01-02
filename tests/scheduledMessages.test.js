@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const express = require('express');
 const sm = require('../src/scheduledMessages');
+const { createCoachNoteSender } = require('../src/coachNoteSend');
 
 // In-memory stand-in for the bits of Firestore the module uses.
 function fakeDb() {
@@ -35,6 +36,10 @@ function fakeDb() {
   return {
     docs,
     collection: coll,
+    batch: () => {
+      const ops = [];
+      return { set: (ref, data, opts) => ops.push([ref.path, data, opts]), commit: async () => ops.forEach(([p, d, o]) => write(p, d, o)) };
+    },
     // Transactions run one at a time, as Firestore's retries make them behave.
     runTransaction: fn => {
       const run = lock.then(() => fn({ get: ref => ref.get(), set: (ref, data, opts) => write(ref.path, data, opts) }));
@@ -273,4 +278,98 @@ test('routes: roster ownership, validation and the full lifecycle', async () => 
   } finally {
     srv.close();
   }
+});
+
+// The real note sender (src/coachNoteSend.js), with its side effects recorded.
+function noteSender(db) {
+  const log = { recorded: [], notified: [], touched: [] };
+  const send = createCoachNoteSender({
+    db,
+    serverTimestamp: () => 'ts',
+    recordCoachNote: async args => { log.recorded.push(args.clientUid); },
+    notifyCoachNote: async args => { log.notified.push(args.clientUsername); },
+    usernameForUid: async uid => (uid === 'u1' ? 'sam' : ''),
+    touch: async (coachUid, ids) => { log.touched.push(...ids); },
+  });
+  return { send, log };
+}
+
+test('a scheduled message to a client without an account is delivered without a push', async () => {
+  const db = fakeDb();
+  db.docs.set('coaches/c1/clients/m1', { status: 'managed', athleteDisplayName: 'Jo from the gym', connectCode: 'ABCD2345' });
+  db.docs.set('coaches/c1/clients/u1', { status: 'active', athleteDisplayName: 'sam' });
+  const { send, log } = noteSender(db);
+  let nowMs = Date.parse('2026-03-02T10:00:00Z');
+  const svc = sm.createScheduledMessages({ db, now: () => new Date(nowMs), log: { error() {} }, sendNote: send });
+
+  const managed = (await svc.create({ coachUid: 'c1', coachUsername: 'coachy', clientUid: 'm1', body: { text: 'Welcome Jo', sendAt: '2026-03-02T10:30:00Z' } })).value;
+  const active = (await svc.create({ coachUid: 'c1', coachUsername: 'coachy', clientUid: 'u1', body: { text: 'Hi Sam', sendAt: '2026-03-02T10:30:00Z' } })).value;
+  nowMs += 3600 * 1000;
+  assert.deepStrictEqual(await svc.runDue(), { sent: 2, skipped: 0, failed: 0, stuck: 0 });
+
+  // Both notes land in the thread and the client's inbox, as a normal Send would.
+  for (const [m, uid, text] of [[managed, 'm1', 'Welcome Jo'], [active, 'u1', 'Hi Sam']]) {
+    const doc = db.docs.get(`scheduledMessages/${m.id}`);
+    assert.strictEqual(doc.status, 'sent');
+    assert.deepStrictEqual(db.docs.get(`coaches/c1/clients/${uid}/notes/${doc.noteId}`), { text, from: 'coachy', coachUsername: 'coachy', createdAt: 'ts' });
+    assert.ok(db.docs.has(`users/${uid}/coachNotes/${doc.noteId}`));
+  }
+  assert.deepStrictEqual(log.recorded.sort(), ['m1', 'u1']);
+  assert.deepStrictEqual(log.touched.sort(), ['m1', 'u1']);
+  // Only the client with an account is pushed; a managed client's name is free text, never a username.
+  assert.deepStrictEqual(log.notified, ['sam']);
+});
+
+test('a weekly message to a client without an account keeps repeating without pushes', async () => {
+  const db = fakeDb();
+  db.docs.set('coaches/c1/clients/m1', { status: 'managed', athleteDisplayName: 'Jo' });
+  const { send, log } = noteSender(db);
+  let nowMs = Date.parse('2026-03-20T10:00:00Z');
+  const svc = sm.createScheduledMessages({ db, now: () => new Date(nowMs), log: { error() {} }, sendNote: send });
+  const m = (await svc.create({ coachUid: 'c1', clientUid: 'm1', body: { text: 'Weekly', sendAt: '2026-03-26T06:00:00Z', tz: 'Europe/Amsterdam', repeatWeekly: true } })).value;
+  nowMs = Date.parse('2026-03-26T06:01:00Z');
+  await svc.runDue();
+  nowMs = Date.parse('2026-04-02T05:01:00Z');
+  await svc.runDue();
+  assert.strictEqual(db.docs.get(`scheduledMessages/${m.id}-w`).status, 'sent');
+  assert.strictEqual(db.docs.get(`scheduledMessages/${m.id}-w-w`).status, 'scheduled');
+  assert.strictEqual(log.recorded.length, 2);
+  assert.deepStrictEqual(log.notified, []);
+});
+
+test('routes accept a client without an account, and still refuse ended links', async () => {
+  const db = fakeDb();
+  db.docs.set('coaches/c1/clients/m1', { status: 'managed', athleteDisplayName: 'Jo' });
+  db.docs.set('coaches/c1/clients/e1', { status: 'ended' });
+  const svc = sm.createScheduledMessages({ db, now: () => new Date('2026-03-02T10:00:00Z'), log: { error() {} }, sendNote: async () => ({ noteId: 'n' }) });
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => { req.user = { username: 'c1', uid: req.get('x-user') }; next(); });
+  app.use('/api/coach', sm.createRouter({
+    db, service: svc, resolveCallerUid: async u => u.uid, clientTimeZone: async () => null,
+    sendError: (res, s, code, message) => res.status(s).json({ success: false, error: { code, message } }),
+    sendSuccess: (res, s, d = {}) => res.status(s).json({ success: true, ...d }),
+  }));
+  const srv = app.listen(0);
+  const call = async (method, url, body, user = 'c1') => {
+    const r = await fetch(`http://127.0.0.1:${srv.address().port}${url}`, { method, headers: { 'content-type': 'application/json', 'x-user': user }, body: body ? JSON.stringify(body) : undefined });
+    return { status: r.status, body: await r.json() };
+  };
+  try {
+    const body = { text: 'Welcome', sendAt: '2026-03-03T07:00:00Z' };
+    assert.strictEqual((await call('POST', '/api/coach/clients/m1/messages/scheduled', body)).status, 201);
+    const list = await call('GET', '/api/coach/clients/m1/messages/scheduled');
+    assert.strictEqual(list.body.messages.length, 1);
+    assert.strictEqual(list.body.clientTz, null); // no account, so no device time zone yet
+    assert.strictEqual((await call('POST', '/api/coach/clients/e1/messages/scheduled', body)).status, 404);
+    assert.strictEqual((await call('POST', '/api/coach/clients/m1/messages/scheduled', body, 'c2')).status, 404);
+  } finally {
+    srv.close();
+  }
+});
+
+test('sendCoachNote refuses a client that is not on the roster', async () => {
+  const { send, log } = noteSender(fakeDb());
+  await assert.rejects(send({ coachUid: 'c1', clientUid: 'nobody', coachUsername: 'coachy', text: 'x' }), e => e.code === 'coach.not_linked');
+  assert.deepStrictEqual(log, { recorded: [], notified: [], touched: [] });
 });

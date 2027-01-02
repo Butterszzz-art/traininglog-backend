@@ -79,6 +79,7 @@ const checkInComments = require('./src/checkInComments');
 const coachCheckInRecords = require('./src/coachCheckInRecords');
 const coachMessages = require('./src/coachMessages');
 const scheduledMessages = require('./src/scheduledMessages');
+const { createCoachNoteSender } = require('./src/coachNoteSend');
 const formChecks = require('./src/formChecks');
 const workoutComments = require('./src/workoutComments');
 const coachLibrary = require('./src/routes/coachLibrary');
@@ -5175,37 +5176,17 @@ const coachNoteLimiter = rateLimit({
   message: { success: false, error: { code: 'coach.rate_limited', message: 'Too many requests. Try again shortly.' } }
 });
 
-// Sends one coach note: the thread copy, the client's inbox copy, the
-// roster's last-message summary, the push and the coaching-activity touch.
-// Used by the notes route and by scheduled messages (src/scheduledMessages.js),
-// so a scheduled message arrives exactly like one sent by hand. Throws
-// { code: 'coach.not_linked' } when the client isn't on the roster.
-async function sendCoachNote({ coachUid, clientUid, coachUsername, text }) {
-  const existing = await db.collection(`coaches/${coachUid}/clients`).doc(clientUid).get();
-  if (!existing.exists) {
-    const e = new Error('This client is not linked to your roster.');
-    e.code = 'coach.not_linked';
-    throw e;
-  }
-  const username = coachUsername || await usernameForUid(coachUid);
-  const noteRef = db.collection(`coaches/${coachUid}/clients/${clientUid}/notes`).doc();
-  const note = { text, from: username, coachUsername: username, createdAt: FieldValue.serverTimestamp() };
-
-  const batch = db.batch();
-  batch.set(noteRef, note);
-  batch.set(db.collection(`users/${clientUid}/coachNotes`).doc(noteRef.id), note);
-  await batch.commit();
-  await coachMessages.recordCoachNote(db, { coachUid, clientUid, text });
-  // A client without an account reads it once they connect.
-  if (!managedClientsLib.isManaged(existing.data())) {
-    await coachNotifications.notifyCoachNote(db, {
-      coachUsername: username, clientUsername: existing.get('athleteDisplayName') || await usernameForUid(clientUid),
-    });
-  }
-
-  await clientProService.touch(coachUid, [clientUid]); // coaching activity
-  return { noteId: noteRef.id };
-}
+// The coach's normal Send and scheduled messages both go through this
+// (src/coachNoteSend.js). Throws { code: 'coach.not_linked' } when the client
+// isn't on the roster.
+const sendCoachNote = createCoachNoteSender({
+  db,
+  serverTimestamp: () => FieldValue.serverTimestamp(),
+  recordCoachNote: args => coachMessages.recordCoachNote(db, args),
+  notifyCoachNote: args => coachNotifications.notifyCoachNote(db, args),
+  usernameForUid: uid => usernameForUid(uid),
+  touch: (coachUid, clientUids) => clientProService.touch(coachUid, clientUids),
+});
 
 // POST /api/coach/clients/:clientUid/notes — body: { text }
 app.post('/api/coach/clients/:clientUid/notes', authenticateToken, requireCoachPlan, coachNoteLimiter, async (req, res) => {
