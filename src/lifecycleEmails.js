@@ -242,7 +242,7 @@ function renderMonthlySummary({ name, stats: s, unsubscribeUrl, appUrl = DEFAULT
 
 function renderCoachNewClient({ coachName, clientName, via, unsubscribeUrl, coachUrl = `${L.SITE_URL}/coach/` }) {
   const subject = `${clientName} joined you on Pocket Coach`;
-  const how = via === 'coach_code' ? 'used your coach code' : 'accepted your invite';
+  const how = via === 'coach_code' ? 'used your coach code' : via === 'connect_code' ? 'connected the client file you set up' : 'accepted your invite';
   const next = [
     'Check their intake and recent training on their client page.',
     'Assign a program and set their macro targets.',

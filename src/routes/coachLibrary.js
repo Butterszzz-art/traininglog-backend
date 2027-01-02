@@ -283,7 +283,8 @@ function createCoachVaultRouter({ db, sendError, sendSuccess, resolveCallerUid, 
       const roster = await db.collection(`coaches/${uid}/clients`).get();
       const active = roster.docs.filter(d => (d.get('status') || '') === 'active');
       if (r.item.audience === 'selected') {
-        const known = new Set(active.map(d => d.id));
+        // Clients without an account yet get it when they connect.
+        const known = new Set(roster.docs.filter(d => ['active', 'managed'].includes(d.get('status'))).map(d => d.id));
         r.item.clientUids = r.item.clientUids.filter(c => known.has(c));
         if (!r.item.clientUids.length) return sendError(res, 422, 'vault.invalid', 'Pick at least one active client.');
       }
