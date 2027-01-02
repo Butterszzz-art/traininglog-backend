@@ -185,6 +185,23 @@ async function notifyCheckInRequest(db, { coachUsername, clientUsername }) {
   });
 }
 
+// Comments under one workout (src/workoutComments.js). The text stays out.
+async function notifyWorkoutComment(db, { coachUsername, clientUsername, workoutId, date }) {
+  return notify(db, {
+    to: clientUsername, type: 'coach_workout_comment', actor: coachUsername, actorName: coachUsername,
+    text: 'commented on your workout', data: { coach: coachUsername, workoutId, date },
+    collapseKey: `coach_workout_comment__${profileKey(coachUsername)}__${workoutId}`,
+  });
+}
+
+async function notifyWorkoutReply(db, { coachUsername, clientUsername, clientUid, workoutId, date }) {
+  return notify(db, {
+    to: coachUsername, type: 'client_workout_comment', actor: clientUsername, actorName: clientUsername,
+    text: 'commented on their workout', data: { client: clientUsername, clientUid: String(clientUid || ''), workoutId, date },
+    collapseKey: `client_workout_comment__${profileKey(clientUsername)}__${workoutId}`,
+  });
+}
+
 // A client sent a form check video (src/formChecks.js); the coach reviewed one.
 async function notifyFormCheckSent(db, { coachUsername, clientUsername, clientUid, exercise }) {
   return notify(db, {
@@ -211,4 +228,4 @@ async function notifyCoachResource(db, { coachUsername, clientUsernames, title }
   });
 }
 
-module.exports = { notifyCheckInSent, notifyCheckInReviewed, notifyCoachResource, notifyFormCheckSent, notifyFormCheckReviewed, notifyClientMessage, notifyCheckInRequest, notifyCheckInComment, notifyCheckInReply, notifyCoachInvite, coachInviteAccepted, coachInviteWithdrawn, coachLeftByClient, notifyCoachNote, notifyCoachPlan, notifyCoachVideo };
+module.exports = { notifyWorkoutComment, notifyWorkoutReply, notifyCheckInSent, notifyCheckInReviewed, notifyCoachResource, notifyFormCheckSent, notifyFormCheckReviewed, notifyClientMessage, notifyCheckInRequest, notifyCheckInComment, notifyCheckInReply, notifyCoachInvite, coachInviteAccepted, coachInviteWithdrawn, coachLeftByClient, notifyCoachNote, notifyCoachPlan, notifyCoachVideo };

@@ -78,6 +78,7 @@ const checkInComments = require('./src/checkInComments');
 const coachCheckInRecords = require('./src/coachCheckInRecords');
 const coachMessages = require('./src/coachMessages');
 const formChecks = require('./src/formChecks');
+const workoutComments = require('./src/workoutComments');
 const coachLibrary = require('./src/routes/coachLibrary');
 const coachNutritionPlans = require('./src/routes/coachNutritionPlans');
 const coachAutomations = require('./src/coachAutomations');
@@ -1185,6 +1186,8 @@ async function deleteFirestoreAccount(uid, username, email) {
   await coachMessages.deleteMessages(db, { coachUid: uid });
   await formChecks.deleteFormChecks(db, { clientUid: uid });
   await formChecks.deleteFormChecks(db, { coachUid: uid });
+  await workoutComments.deleteWorkoutComments(db, { clientUid: uid });
+  await workoutComments.deleteWorkoutComments(db, { coachUid: uid });
   await deleteExerciseBests(db, username);
   await deleteNotifications(db, username);
   await deleteCalendarFeed(db, username);
@@ -3911,6 +3914,8 @@ function coachClientSummary(id, data, now = new Date()) {
     photoDates: Array.isArray(data.photoDates) ? data.photoDates : [],
     coachCommentDates: Array.isArray(data.coachCommentDates) ? data.coachCommentDates : [],
     awaitingReplyDates: Array.isArray(data.awaitingReplyDates) ? data.awaitingReplyDates : [],
+    // Workouts where the client wrote last (src/workoutComments.js).
+    awaitingWorkoutReplies: workoutComments.awaiting(data.awaitingWorkoutReplies),
     // Inbox summary and the open check-in request (src/coachMessages.js).
     ...coachMessages.rosterSummary(data),
     // Check-in frequency and the coach's own questions; the newest check-in
@@ -4177,7 +4182,7 @@ async function activeCoachUidsFor(clientUid) {
 }
 
 // PUT /api/client/coach-sharing — body: { checkIns?, bodyweight?, workouts?,
-// workoutLogs?, activity?, nutrition?, photos? }.
+// workoutLogs?, workoutNotes?, activity?, nutrition?, photos? }.
 // Turning a switch off also deletes that data from every coach's copy.
 app.put('/api/client/coach-sharing', authenticateToken, async (req, res) => {
   if (!firebaseEnabled) return sendError(res, 503, 'coach.firebase_disabled', 'Client linking requires a migrated (Firebase) account.');
@@ -4346,6 +4351,7 @@ async function endPhotoSharing(coachUid, clientUid) {
   await checkInComments.deleteComments(db, { coachUid, clientUid });
   await coachMessages.deleteMessages(db, { coachUid, clientUid });
   await formChecks.deleteFormChecks(db, { coachUid, clientUid });
+  await workoutComments.deleteWorkoutComments(db, { coachUid, clientUid });
   if (!(await activeCoachUidsFor(clientUid)).length) await checkInPhotos.deleteAllPhotos(db, clientUid);
 }
 
@@ -6201,6 +6207,19 @@ const checkInCommentRouters = checkInComments.createRouters({
 });
 app.use('/api/client/checkins', authenticateToken, checkInCommentLimiter, commentsAvailable, checkInCommentRouters.client);
 app.use('/api/coach/clients/:clientUid', authenticateToken, requireCoachPlan, checkInCommentLimiter, commentsAvailable, checkInCommentRouters.coach);
+
+// ── Workout comments (src/workoutComments.js) ────────────────────────────────
+const workoutCommentRouters = workoutComments.createRouters({
+  db, sendError, sendSuccess, resolveCallerUid, usernameForUid,
+  logsAllowed: async clientUid => {
+    const snap = await db.collection('users').doc(clientUid).get();
+    return coachShare.workoutLogsAllowed(snap.exists ? snap.get('coachSharing') : null);
+  },
+  notifyComment: args => coachNotifications.notifyWorkoutComment(db, args),
+  notifyReply: args => coachNotifications.notifyWorkoutReply(db, args),
+});
+app.use('/api/client/workout-comments', authenticateToken, checkInCommentLimiter, commentsAvailable, workoutCommentRouters.client);
+app.use('/api/coach/clients/:clientUid', authenticateToken, requireCoachPlan, checkInCommentLimiter, commentsAvailable, workoutCommentRouters.coach);
 
 // ── Coach's private check-in records (src/coachCheckInRecords.js) ───────────
 app.use('/api/coach/clients/:clientUid', authenticateToken, requireCoachPlan, checkInCommentLimiter, commentsAvailable,
